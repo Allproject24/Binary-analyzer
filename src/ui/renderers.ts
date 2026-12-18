@@ -45,11 +45,10 @@ const MAX_STRING_DISPLAY = 120;
 function formatStringDisplay(value: string, truncated?: boolean, raw?: boolean): string {
   const needsCut = value.length > MAX_STRING_DISPLAY;
   const shown = needsCut ? value.slice(0, MAX_STRING_DISPLAY) : value;
-  const suffix = raw
-    ? ' <span class="muted tiny">(raw .rodata)</span>'
-    : needsCut || truncated
-      ? ' <span class="muted tiny">(terpotong)</span>'
-      : '';
+  if (raw) {
+    return `<span class="str-raw">${escapeHtml(shown)}</span> <span class="str-raw-tag">(raw .rodata)</span>`;
+  }
+  const suffix = needsCut || truncated ? ' <span class="muted tiny">(terpotong)</span>' : '';
   return `${escapeHtml(shown)}${suffix}`;
 }
 
@@ -88,7 +87,7 @@ export function renderOverview(file: ActiveFileState): string {
             .slice(0, 60)
             .map(
               (m) => `<div class="mod-row">
-                <div class="mod-path mono truncate">${escapeHtml(m.path)}</div>
+                <div class="mod-path mono">${escapeHtml(m.path)}</div>
                 <div class="mod-ver mono">${escapeHtml(m.version || '-')}</div>
               </div>`,
             )
@@ -309,7 +308,7 @@ export function renderSymbolsShell(
             ${selectedPkgObj.files
               .map(
                 (f) => `<div class="mod-row">
-                  <span class="mod-path mono truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+                  <span class="mod-path mono" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
                   <span class="mod-ver mono">${f.functions} fn</span>
                 </div>`,
               )
@@ -358,7 +357,9 @@ export function renderSymbolsShell(
               : ''
           }
         </div>
+      </div>
 
+      <div class="list-filters">
         <div class="chip-row" aria-label="Filter paket">${pkgChips}</div>
 
         <div class="list-status">
@@ -724,8 +725,10 @@ export function renderDetailView(
                 return `<div class="code-line${isResolved ? ' is-resolved' : ''}">
                   <span class="code-addr mono">${formatHex(insn.address)}</span>
                   <span class="code-mnem mono">${escapeHtml(insn.mnemonic)}</span>
-                  <span class="code-ops mono">${escapeHtml(insn.opStr)}</span>
-                  ${pill}
+                  <span class="code-rest">
+                    ${insn.opStr ? `<span class="code-ops mono">${escapeHtml(insn.opStr)}</span>` : ''}
+                    ${pill}
+                  </span>
                 </div>`;
               })
               .join('')}
@@ -744,7 +747,7 @@ export function renderDetailView(
                           <span class="sym-addr mono">${formatHex(sx.address)}</span>
                           <span class="meta-pill mono">${escapeHtml(sx.section)}</span>
                         </div>
-                        <div class="str-val mono break-word">${formatStringDisplay(sx.value, sx.truncated, sx.raw)}</div>
+                        <div class="str-val mono break-word${sx.encoding === 'hex' ? ' is-hex' : ''}">${formatStringDisplay(sx.value, sx.truncated, sx.raw)}</div>
                       </div>`,
                     )
                     .join('')}

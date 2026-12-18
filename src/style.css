@@ -536,16 +536,32 @@ textarea {
 .mod-list { display: flex; flex-direction: column; gap: 6px; }
 .mod-row {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  column-gap: 12px;
+  row-gap: 2px;
   min-height: 30px;
   border-bottom: 1px solid var(--border);
-  padding-bottom: 6px;
+  padding-bottom: 8px;
 }
 .mod-row:last-child { border-bottom: none; padding-bottom: 0; }
-.mod-path { font-size: 12.5px; flex: 1; min-width: 0; }
-.mod-ver { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+/* Path wraps (never "github.com/…"); a long version drops to its own line, right-aligned. */
+.mod-path {
+  font-size: 12.5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mod-ver {
+  font-size: 11px;
+  color: var(--muted);
+  flex: 0 1 auto;
+  margin-left: auto;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
 
 /* Semantic Badges */
 .badge {
@@ -976,21 +992,20 @@ textarea {
 }
 
 .code-scroll {
-  width: max-content;
-  min-width: 100%;
+  min-width: 0;
   padding: 6px 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-family: var(--mono);
 }
 
+/* Columns: address | mnemonic | operands (+ annotation, wraps under the operands). */
 .code-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 10px 2px 0;
-  min-width: max-content;
+  display: grid;
+  grid-template-columns: 72px 54px minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: start;
+  padding: 2px 10px 2px 8px;
   font-size: 12px;
-  line-height: 1.5;
-  white-space: nowrap;
+  line-height: 1.55;
   border-left: 2px solid transparent;
 }
 
@@ -999,47 +1014,46 @@ textarea {
   border-left-color: var(--success);
 }
 
-/* Address gutter stays visible during horizontal scroll. */
 .code-addr {
-  flex: 0 0 auto;
-  min-width: 72px;
-  box-sizing: content-box;
-  padding: 0 8px 0 10px;
   font-size: 11px;
+  line-height: 1.75;
   color: #64748b;
-  position: sticky;
-  left: 0;
-  z-index: 1;
-  background-color: #0a0f18;
-}
-
-.code-line.is-resolved .code-addr {
-  background-image: linear-gradient(rgba(52, 211, 153, 0.08), rgba(52, 211, 153, 0.08));
+  white-space: nowrap;
 }
 
 .code-mnem {
-  flex: 0 0 auto;
-  min-width: 58px;
   color: var(--accent);
   font-weight: 700;
+  white-space: nowrap;
+}
+
+.code-rest {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 3px 8px;
+  min-width: 0;
 }
 
 .code-ops {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   color: var(--text);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
-/* Annotation sits inline after the operands, never over the instruction text. */
 .ann-pill {
-  flex: 0 0 auto;
-  white-space: nowrap;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
   padding: 1px 6px;
   border-radius: 6px;
   font-size: 11px;
+  line-height: 1.4;
   border: 1px solid transparent;
-  margin-left: 10px;
-  position: static;
+  text-align: left;
 }
 
 .ann-str {
@@ -1278,3 +1292,19 @@ textarea {
   margin-top: max(24px, 10vh);
   margin-bottom: 24px;
 }
+
+/* Symbols tab: only search + source chips stick; package chips and count scroll away. */
+.list-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0 8px;
+}
+
+/* Raw .rodata / hex data in string references: visibly de-emphasised. */
+.str-raw { color: var(--muted); }
+.str-raw-tag { color: var(--muted); font-size: 11px; opacity: 0.8; white-space: nowrap; }
+.str-val.is-hex { color: var(--warn); }
+
+/* Detail view: a little breathing room under the last block. */
+.detail-scroll { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
