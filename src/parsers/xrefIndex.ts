@@ -85,6 +85,7 @@ export function buildBinaryXrefAndCallGraph(
     section: string;
     pkgGroup: string;
     truncated: boolean;
+    raw: boolean;
     funcSet: Set<string>;
     functions: Array<{ file: string; name: string; addr: number }>;
     instructions: Array<{ func: string; pc: number }>;
@@ -141,6 +142,7 @@ export function buildBinaryXrefAndCallGraph(
         section: resolved.section,
         pkgGroup: derivePkgGroup(sym.pkgName, mainPath),
         truncated: resolved.truncated,
+        raw: Boolean(resolved.raw),
         funcSet: new Set(),
         functions: [],
         instructions: [],
@@ -182,6 +184,19 @@ export function buildBinaryXrefAndCallGraph(
     movzImm.fill(-1);
     movzPc.fill(-1);
 
+    // Look ahead (up to 6 words) for `mov/movz x<lenReg>, #imm` right after an ADD/ADR.
+    const peekLenAhead = (i: number, lenReg: number): number | undefined => {
+      if (lenReg < 0) return undefined;
+      for (let k = 1; k <= 6 && i + k < insnCount; k++) {
+        const w = view.getUint32(fileOff + (i + k) * 4, le) >>> 0;
+        if ((w & 0x7f800000) !== 0x52800000) continue;
+        if (((w >>> 21) & 3) !== 0 || (w & 0x1f) !== lenReg) continue;
+        const imm = (w >>> 5) & 0xffff;
+        if (imm >= 1 && imm <= 4096) return imm;
+      }
+      return undefined;
+    };
+
     for (let i = 0; i < insnCount; i++) {
       if (scannedInsns >= maxTotalInsns) break;
       scannedInsns++;
@@ -206,7 +221,7 @@ export function buildBinaryXrefAndCallGraph(
         const hw = (u >>> 21) & 3;
         const imm16 = (u >>> 5) & 0xffff;
         const rd = u & 0x1f;
-        if (hw === 0 && imm16 >= 1 && imm16 <= 256 && rd < 31) {
+        if (hw === 0 && imm16 >= 1 && imm16 <= 4096 && rd < 31) {
           movzImm[rd] = imm16;
           movzPc[rd] = pc;
         }
@@ -234,7 +249,7 @@ export function buildBinaryXrefAndCallGraph(
         const explicitLen =
           lenReg >= 0 && movzImm[lenReg] > 0 && pc - movzPc[lenReg] <= 24
             ? movzImm[lenReg]
-            : undefined;
+            : peekLenAhead(i, lenReg);
         recordString(pc + imm, sym, pc, explicitLen);
         continue;
       }
@@ -252,7 +267,7 @@ export function buildBinaryXrefAndCallGraph(
           const explicitLen =
             lenReg >= 0 && movzImm[lenReg] > 0 && pc - movzPc[lenReg] <= 24
               ? movzImm[lenReg]
-              : undefined;
+              : peekLenAhead(i, lenReg);
           recordString(prevPage + val, sym, pc, explicitLen);
         }
         continue;
@@ -284,6 +299,7 @@ export function buildBinaryXrefAndCallGraph(
       section: acc.section,
       pkgGroup: acc.pkgGroup,
       truncated: acc.truncated,
+      raw: acc.raw ? true : undefined,
       functions: acc.functions,
       instructions: acc.instructions,
     }));

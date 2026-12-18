@@ -5,7 +5,8 @@ import { findSectionByVaddr, PT_LOAD, vaddrToOffset } from '../parsers/elfParser
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 const MAX_STRING_HEADER_LEN = 8192;
-const MAX_CSTRING_LEN = 120;
+const MAX_EXPLICIT_LEN = 4096;
+const MAX_RAW_LEN = 32;
 
 function isVaddrInPtLoad(elf: ParsedElfFile, vaddr: number): boolean {
   for (const ph of elf.programHeaders) {
@@ -94,6 +95,8 @@ export interface ResolvedDataValue {
   encoding: 'ascii' | 'utf8' | 'hex';
   section: string;
   truncated: boolean;
+  /** true when neither StringHeader nor an explicit length was available (capped at 32 chars). */
+  raw?: boolean;
 }
 
 function isPrintableByte(b: number): boolean {
@@ -122,9 +125,10 @@ function toHexPreview(bytes: Uint8Array, maxBytes = 12): string {
 
 /**
  * Resolve string/data at virtual address.
- * - If explicitLen (from Go string header / MOVZ len pair) is provided and plausible,
- *   slice exact byte length to avoid concatenating adjacent packed .rodata strings.
- * - Otherwise stop at NUL, non-printable byte, or maxLen (marking truncated=true).
+ * 1. StringHeader {dataPtr u64 @+0, len u64 @+8} when plausible.
+ * 2. Else explicitLen (0 < len <= 4096, from nearby MOVZ/MOV #imm): read exactly `len` bytes.
+ * 3. Else at most 32 chars, returned with raw=true (packed .rodata table, boundaries unknown).
+ * The result is never unbounded.
  */
 export function resolveDataAtVaddr(
   elf: ParsedElfFile,
@@ -146,8 +150,13 @@ export function resolveDataAtVaddr(
   const headerResolved = resolveGoStringHeader(elf, vaddr, maxLen);
   if (headerResolved) return headerResolved;
 
-  // Prefer exact length from Go (ptr, len) string pair when plausible
-  if (typeof explicitLen === 'number' && explicitLen >= 1 && explicitLen <= 512) {
+  // 2) Exact length from the Go (ptr, len) pair seen in nearby instructions (MOVZ/MOV #imm).
+  if (
+    typeof explicitLen === 'number' &&
+    Number.isInteger(explicitLen) &&
+    explicitLen > 0 &&
+    explicitLen <= MAX_EXPLICIT_LEN
+  ) {
     const sliceEnd = Math.min(elf.bytes.length, off + explicitLen);
     const slice = elf.bytes.subarray(off, sliceEnd);
     let printable = 0;
@@ -156,7 +165,6 @@ export function resolveDataAtVaddr(
       const b = slice[i];
       if (isPrintableByte(b)) printable++;
       else if (b >= 0xc2 && b <= 0xf4) hasHighUtf8 = true;
-      else if (b >= 0x80 && b <= 0xbf && hasHighUtf8) { /* cont */ }
     }
     if (slice.length >= 1 && (printable >= Math.ceil(slice.length * 0.7) || hasHighUtf8)) {
       const decoded = textDecoder.decode(slice);
@@ -165,25 +173,21 @@ export function resolveDataAtVaddr(
         value: text,
         encoding: hasHighUtf8 ? 'utf8' : 'ascii',
         section: secName || '.rodata/.data',
-        truncated: truncated || sliceEnd - off < explicitLen,
+        truncated: truncated || slice.length < explicitLen,
       };
     }
   }
 
-  // Fallback: bounded C-string, never more than 120 bytes, always marked truncated.
-  const cappedMax = Math.min(maxLen, MAX_CSTRING_LEN);
-  const limit = Math.min(elf.bytes.length, off + cappedMax + 1);
+  // 3) No header and no explicit length: this is most likely a packed Go string table in
+  //    .rodata (no NULs). Never read to the end: take at most 32 chars and flag it as raw.
+  const rawLimit = Math.min(elf.bytes.length, off + MAX_RAW_LEN);
   let end = off;
   let printableCount = 0;
   let hasHighUtf8 = false;
-  let hitBoundary = false;
 
-  while (end < limit) {
+  while (end < rawLimit) {
     const b = elf.bytes[end];
-    if (b === 0) {
-      hitBoundary = true;
-      break;
-    }
+    if (b === 0) break;
     if (isPrintableByte(b)) {
       printableCount++;
     } else if (b >= 0xc2 && b <= 0xf4) {
@@ -191,26 +195,22 @@ export function resolveDataAtVaddr(
     } else if (b >= 0x80 && b <= 0xbf && hasHighUtf8) {
       // UTF-8 continuation byte
     } else {
-      hitBoundary = true;
       break;
     }
     end++;
   }
 
   const rawLen = end - off;
-  const reachedMax = !hitBoundary && rawLen >= cappedMax;
-
   if (rawLen >= 3 && (printableCount >= Math.floor(rawLen * 0.8) || hasHighUtf8)) {
-    const slice = elf.bytes.subarray(off, Math.min(end, off + cappedMax));
-    const decoded = textDecoder.decode(slice);
-    const { text, truncated } = sanitizePrintable(decoded, cappedMax);
+    const decoded = textDecoder.decode(elf.bytes.subarray(off, end));
+    const { text } = sanitizePrintable(decoded, MAX_RAW_LEN);
     if (text.length >= 2) {
-      const isTruncated = true;
       return {
-        value: isTruncated && !text.endsWith('…') ? `${text}…` : text,
+        value: `${text}…`,
         encoding: hasHighUtf8 ? 'utf8' : 'ascii',
         section: secName || '.rodata/.data',
-        truncated: isTruncated,
+        truncated: true,
+        raw: true,
       };
     }
   }

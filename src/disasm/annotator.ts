@@ -6,7 +6,7 @@ import type {
   UnifiedSymbol,
 } from '../types/elf';
 import type { ParsedElfFile } from '../parsers/elfParser';
-import { vaddrToOffset } from '../parsers/elfParser';
+import { PT_LOAD } from '../parsers/elfParser';
 import { disassembleArm64 } from './capstoneBridge';
 import { resolveDataAtVaddr } from './strings';
 
@@ -27,6 +27,60 @@ function normalizeReg(reg: string): string {
   return reg.trim().toLowerCase();
 }
 
+/**
+ * VA -> file offset strictly via PT_LOAD: p_vaddr <= VA < p_vaddr + p_filesz,
+ * file_offset = p_offset + (VA - p_vaddr). Section offsets are never used (ET_DYN safe).
+ * Also returns how many bytes remain inside that segment's file-backed range.
+ */
+function ptLoadOffset(
+  vaddr: number,
+  elf: ParsedElfFile,
+): { offset: number; remaining: number } | null {
+  for (const ph of elf.programHeaders) {
+    if (ph.type !== PT_LOAD) continue;
+    if (vaddr >= ph.vaddr && vaddr < ph.vaddr + ph.filesz) {
+      return {
+        offset: ph.offset + (vaddr - ph.vaddr),
+        remaining: ph.vaddr + ph.filesz - vaddr,
+      };
+    }
+  }
+  return null;
+}
+
+function regNumber(token: string | undefined): number | null {
+  const m = /^[xw](\d+)$/i.exec((token ?? '').trim());
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  return n >= 0 && n < 31 ? n : null;
+}
+
+/**
+ * Look for `mov/movz x(N+1), #imm` within a few instructions around an ADRP+ADD / ADR
+ * that loads into xN: the Go (ptr, len) pair. Returns imm if 0 < imm <= 4096.
+ */
+function findExplicitLenSafe(
+  insns: Array<{ mnemonic: string; opStr: string }>,
+  idx: number,
+  destToken: string | undefined,
+): number | undefined {
+  const dest = regNumber(destToken);
+  if (dest === null || dest + 1 > 30) return undefined;
+  const lenReg = dest + 1;
+  const lo = Math.max(0, idx - 6);
+  const hi = Math.min(insns.length - 1, idx + 6);
+  for (let k = hi; k >= lo; k--) {
+    if (k === idx) continue;
+    const mn = insns[k].mnemonic.toLowerCase();
+    if (mn !== 'mov' && mn !== 'movz') continue;
+    const parts = insns[k].opStr.split(',');
+    if (regNumber(parts[0]) !== lenReg) continue;
+    const imm = parseHexImmediate(parts[1] ?? '');
+    if (imm !== null && imm > 0 && imm <= 4096) return imm;
+  }
+  return undefined;
+}
+
 export async function disassembleAndAnnotateFunction(
   fileId: string,
   elf: ParsedElfFile,
@@ -38,14 +92,14 @@ export async function disassembleAndAnnotateFunction(
 ): Promise<DisasmFunctionResult> {
   const warnings: string[] = [];
   const startAddr = symbol.address;
-  const endAddr =
-    symbol.endAddress > symbol.address
-      ? symbol.endAddress
-      : symbol.address + 64;
-  const rawSize = Math.max(4, Math.min(endAddr - startAddr, maxInstructions * 4));
+  const rangeSize = symbol.endAddress > symbol.address ? symbol.endAddress - symbol.address : 0;
+  // Declared function size: prefer symbol.size, fall back to the address range, else 64 B.
+  const declaredSize = Math.max(symbol.size > 0 ? symbol.size : 0, rangeSize) || 64;
+  const endAddr = startAddr + declaredSize;
+  const rawSize = Math.max(4, Math.min(declaredSize, maxInstructions * 4));
 
-  const fileOffset = vaddrToOffset(startAddr, elf.programHeaders, elf.sections);
-  if (fileOffset === null || fileOffset >= elf.bytes.length) {
+  const loc = ptLoadOffset(startAddr, elf);
+  if (loc === null || loc.offset >= elf.bytes.length) {
     return {
       fileId,
       symbolAddress: startAddr,
@@ -63,12 +117,13 @@ export async function disassembleAndAnnotateFunction(
       callers: knownCallers,
       callees: knownCallees,
       warnings: [
-        `Alamat 0x${startAddr.toString(16)} tidak dapat dipetakan ke offset berkas ELF.`,
+        `Alamat 0x${startAddr.toString(16)} tidak berada di segmen PT_LOAD mana pun (p_filesz).`,
       ],
     };
   }
 
-  const available = Math.min(rawSize, elf.bytes.length - fileOffset);
+  const fileOffset = loc.offset;
+  const available = Math.min(rawSize, loc.remaining, elf.bytes.length - fileOffset);
   const codeSlice = elf.bytes.subarray(fileOffset, fileOffset + available);
   const { engine, instructions: rawInsns, warning } = await disassembleArm64(
     codeSlice,
@@ -89,8 +144,9 @@ export async function disassembleAndAnnotateFunction(
   const recordString = (
     targetAddr: number,
     fromAddr: number,
+    explicitLen?: number,
   ): { value: string; encoding: 'ascii' | 'utf8' | 'hex' } | null => {
-    const resolved = resolveDataAtVaddr(elf, targetAddr, 120);
+    const resolved = resolveDataAtVaddr(elf, targetAddr, 120, explicitLen);
     if (!resolved) return null;
     if (!seenStringAddrs.has(targetAddr)) {
       seenStringAddrs.add(targetAddr);
@@ -103,12 +159,14 @@ export async function disassembleAndAnnotateFunction(
         fromAddr,
         fromFile: symbol.sourceFile,
         truncated: resolved.truncated,
+        raw: resolved.raw ? true : undefined,
       });
     }
     return resolved;
   };
 
-  for (const insn of rawInsns) {
+  for (let insnIdx = 0; insnIdx < rawInsns.length; insnIdx++) {
+    const insn = rawInsns[insnIdx];
     const mn = insn.mnemonic.toLowerCase();
     const ops = insn.opStr;
     let annotation = '';
@@ -167,7 +225,11 @@ export async function disassembleAndAnnotateFunction(
         const target = parseHexImmediate(parts[1]);
         if (target !== null) {
           refStringAddr = target;
-          const res = recordString(target, insn.address);
+          const res = recordString(
+            target,
+            insn.address,
+            findExplicitLenSafe(rawInsns, insnIdx, parts[0]),
+          );
           if (res) {
             refString = res.value;
             refEncoding = res.encoding;
@@ -187,7 +249,11 @@ export async function disassembleAndAnnotateFunction(
         if (prev && imm !== null && insn.address - prev.insnAddr <= 64) {
           const fullAddr = prev.page + imm;
           refStringAddr = fullAddr;
-          const res = recordString(fullAddr, insn.address);
+          const res = recordString(
+            fullAddr,
+            insn.address,
+            findExplicitLenSafe(rawInsns, insnIdx, parts[0]),
+          );
           if (res) {
             refString = res.value;
             refEncoding = res.encoding;

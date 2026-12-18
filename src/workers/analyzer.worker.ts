@@ -51,6 +51,14 @@ function toCallRefs(
   return refs;
 }
 
+/** Detail payload must carry the same source fields as the symbol list entry. */
+function withSourceMeta(res: DisasmFunctionResult, sym: UnifiedSymbol): DisasmFunctionResult {
+  res.sourceFile = typeof sym.sourceFile === 'string' ? sym.sourceFile : '';
+  res.lineStart = sym.lineStart > 0 ? sym.lineStart : 0;
+  res.lineEnd = sym.lineEnd > 0 ? sym.lineEnd : 0;
+  return res;
+}
+
 self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
   const req = ev.data;
   if (!req || !req.type) return;
@@ -176,14 +184,17 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
       const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.symbolByAddr);
       const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.symbolByAddr);
 
-      const result = await disassembleAndAnnotateFunction(
-        req.fileId,
-        ctx.elf,
+      const result = withSourceMeta(
+        await disassembleAndAnnotateFunction(
+          req.fileId,
+          ctx.elf,
+          sym,
+          ctx.symbolByAddr,
+          req.maxInstructions ?? 2000,
+          callers,
+          callees,
+        ),
         sym,
-        ctx.symbolByAddr,
-        req.maxInstructions ?? 2000,
-        callers,
-        callees,
       );
 
       post({
@@ -225,7 +236,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
           callers,
           callees,
         );
-        results.push(res);
+        results.push(withSourceMeta(res, sym));
         totalInsns += res.insnCount;
         for (const sx of res.stringsXref) {
           allStringsXref.push(sx);

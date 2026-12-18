@@ -148,6 +148,7 @@ export interface StringXref {
   fromAddr: number;
   fromFile?: string;
   truncated?: boolean;
+  raw?: boolean;
 }
 
 export interface StringXrefGroupEntry {
@@ -156,6 +157,7 @@ export interface StringXrefGroupEntry {
   section: string;
   pkgGroup: string;
   truncated?: boolean;
+  raw?: boolean;
   functions: Array<{ file: string; name: string; addr: number }>;
   instructions: Array<{ func: string; pc: number }>;
 }

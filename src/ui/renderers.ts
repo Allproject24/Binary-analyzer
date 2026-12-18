@@ -42,10 +42,14 @@ function shortFileName(path: string): string {
 
 const MAX_STRING_DISPLAY = 120;
 
-function formatStringDisplay(value: string, truncated?: boolean): string {
+function formatStringDisplay(value: string, truncated?: boolean, raw?: boolean): string {
   const needsCut = value.length > MAX_STRING_DISPLAY;
   const shown = needsCut ? value.slice(0, MAX_STRING_DISPLAY) : value;
-  const suffix = needsCut || truncated ? ' <span class="muted tiny">(terpotong)</span>' : '';
+  const suffix = raw
+    ? ' <span class="muted tiny">(raw .rodata)</span>'
+    : needsCut || truncated
+      ? ' <span class="muted tiny">(terpotong)</span>'
+      : '';
   return `${escapeHtml(shown)}${suffix}`;
 }
 
@@ -427,7 +431,7 @@ export function renderStringsView(
                 <span class="sym-addr mono">${formatHex(h.address)}</span>
                 <span class="meta-pill mono">${refCount > 0 ? `${refCount} fn` : escapeHtml(h.section)}</span>
               </div>
-              <div class="str-val mono truncate">${formatStringDisplay(h.value, h.xref?.truncated)}</div>
+              <div class="str-val mono truncate">${formatStringDisplay(h.value, h.xref?.truncated, h.xref?.raw)}</div>
             </summary>
             ${refsHtml}
           </details>`;
@@ -643,12 +647,14 @@ export function renderDetailView(
           <div class="chip-wrap">
             ${
               (() => {
-                const fileLine = disasm.sourceFile
-                  ? formatSourceFileLine(disasm.sourceFile.trim(), disasm.lineStart, disasm.lineEnd).trim()
-                  : '';
-                return fileLine
-                  ? `<span class="meta-pill mono accent-text">${escapeHtml(fileLine)}</span>`
-                  : '';
+                const sf = typeof disasm.sourceFile === 'string' ? disasm.sourceFile.trim() : '';
+                if (!sf) return '';
+                const label = formatSourceFileLine(
+                  shortFileName(sf) || sf,
+                  Number(disasm.lineStart) || 0,
+                  Number(disasm.lineEnd) || 0,
+                );
+                return `<span class="meta-pill mono accent-text" title="${escapeHtml(sf)}">${escapeHtml(label)}</span>`;
               })()
             }
             <span class="meta-pill mono">${formatHex(disasm.symbolAddress)} – ${formatHex(disasm.endAddress)}</span>
@@ -737,7 +743,7 @@ export function renderDetailView(
                           <span class="sym-addr mono">${formatHex(sx.address)}</span>
                           <span class="meta-pill mono">${escapeHtml(sx.section)}</span>
                         </div>
-                        <div class="str-val mono break-word">${formatStringDisplay(sx.value, sx.truncated)}</div>
+                        <div class="str-val mono break-word">${formatStringDisplay(sx.value, sx.truncated, sx.raw)}</div>
                       </div>`,
                     )
                     .join('')}
