@@ -25,7 +25,9 @@ body,
 #app {
   margin: 0;
   padding: 0;
+  height: 100vh;
   height: 100dvh;
+  height: var(--app-h, 100dvh);
   width: 100%;
   overflow: hidden;
   background: var(--bg);
@@ -98,7 +100,9 @@ textarea {
 .app-shell {
   display: flex;
   flex-direction: column;
+  height: 100vh;
   height: 100dvh;
+  height: var(--app-h, 100dvh);
   width: 100%;
   overflow: hidden;
   background: var(--bg);
@@ -1194,4 +1198,83 @@ textarea {
 
 .call-block {
   min-width: 0;
+}
+
+/* ============================================================
+   LAYOUT ROBUSTNESS (shell, bottom nav, clipping guards)
+   ============================================================ */
+#app {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.app-shell {
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+
+/* Nothing in the shell column may shrink (that is what clipped content); only main scrolls. */
+.app-shell > * {
+  flex-shrink: 0;
+}
+
+.app-shell > .main-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.app-shell > .alert {
+  margin: 8px 12px 0;
+}
+
+.bottom-nav {
+  position: relative;
+  box-shadow: 0 -6px 16px rgba(0, 0, 0, 0.25);
+}
+
+.bottom-nav .nav-item {
+  min-width: 0;
+}
+
+.bottom-nav .nav-item span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.nav-item:not(:disabled):active {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+/* Soft keyboard open: give the space back to the content. */
+.kb-open .bottom-nav {
+  display: none;
+}
+
+/* Grid/flex children may shrink below their content so long text wraps instead of clipping. */
+.stat-card,
+.source-pill,
+.kv-row,
+.kv-v,
+.str-row,
+.sym-row,
+.mod-row {
+  min-width: 0;
+}
+
+.kv-v {
+  overflow-wrap: anywhere;
+}
+
+.empty-hero {
+  margin-top: max(24px, 10vh);
+  margin-bottom: 24px;
 }

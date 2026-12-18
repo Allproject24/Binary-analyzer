@@ -745,7 +745,7 @@ export class ElfAnalyzerApp {
     return results;
   }
 
-  private renderBottomNav(): string {
+  private renderBottomNav(hasFile: boolean): string {
     const items: Array<{ id: NavTab; label: string; icon: string }> = [
       {
         id: 'overview',
@@ -775,10 +775,10 @@ export class ElfAnalyzerApp {
     ];
 
     return `
-      <nav class="bottom-nav" aria-label="Navigasi utama">
+      <nav class="bottom-nav${hasFile ? '' : ' is-idle'}" aria-label="Navigasi utama">
         ${items
           .map(
-            (item) => `<button type="button" class="nav-item${this.activeTab === item.id ? ' active' : ''}" data-action="nav-tab" data-tab="${item.id}">
+            (item) => `<button type="button" class="nav-item${this.activeTab === item.id ? ' active' : ''}" data-action="nav-tab" data-tab="${item.id}"${hasFile ? '' : ' disabled'}>
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${item.icon}</svg>
               <span>${item.label}</span>
             </button>`,
@@ -893,7 +893,7 @@ export class ElfAnalyzerApp {
           <div class="main-inner">${bodyHtml}</div>
         </main>
 
-        ${file ? this.renderBottomNav() : ''}
+        ${this.renderBottomNav(Boolean(file))}
         ${detailHtml}
       </div>
     `;
