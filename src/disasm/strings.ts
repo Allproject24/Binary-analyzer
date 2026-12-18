@@ -5,6 +5,7 @@ import { findSectionByVaddr, PT_LOAD, vaddrToOffset } from '../parsers/elfParser
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 const MAX_STRING_HEADER_LEN = 8192;
+const MIN_EXPLICIT_LEN = 8;
 const MAX_EXPLICIT_LEN = 4096;
 const MAX_RAW_LEN = 32;
 
@@ -154,7 +155,7 @@ export function resolveDataAtVaddr(
   if (
     typeof explicitLen === 'number' &&
     Number.isInteger(explicitLen) &&
-    explicitLen > 0 &&
+    explicitLen >= MIN_EXPLICIT_LEN &&
     explicitLen <= MAX_EXPLICIT_LEN
   ) {
     const sliceEnd = Math.min(elf.bytes.length, off + explicitLen);
@@ -168,13 +169,18 @@ export function resolveDataAtVaddr(
     }
     if (slice.length >= 1 && (printable >= Math.ceil(slice.length * 0.7) || hasHighUtf8)) {
       const decoded = textDecoder.decode(slice);
-      const { text, truncated } = sanitizePrintable(decoded, maxLen);
-      return {
-        value: text,
-        encoding: hasHighUtf8 ? 'utf8' : 'ascii',
-        section: secName || '.rodata/.data',
-        truncated: truncated || slice.length < explicitLen,
-      };
+      // Packed-table look ("Ints:Ptrs:pmull…"): several ':' with no space or '/' => not a sentence.
+      const colons = (decoded.match(/:/g) ?? []).length;
+      const looksLikeTable = colons >= 2 && !/[\s/]/.test(decoded);
+      if (!looksLikeTable) {
+        const { text, truncated } = sanitizePrintable(decoded, maxLen);
+        return {
+          value: text,
+          encoding: hasHighUtf8 ? 'utf8' : 'ascii',
+          section: secName || '.rodata/.data',
+          truncated: truncated || slice.length < explicitLen,
+        };
+      }
     }
   }
 

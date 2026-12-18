@@ -644,7 +644,7 @@ export function renderDetailView(
         }
         <div class="card card-pad-sm detail-meta">
           <div class="detail-pkg mono truncate">${escapeHtml(disasm.pkgName)}</div>
-          <div class="chip-wrap">
+          <div class="chip-wrap detail-pills">
             ${
               (() => {
                 const sf = typeof disasm.sourceFile === 'string' ? disasm.sourceFile.trim() : '';
@@ -657,9 +657,10 @@ export function renderDetailView(
                 return `<span class="meta-pill mono accent-text" title="${escapeHtml(sf)}">${escapeHtml(label)}</span>`;
               })()
             }
-            <span class="meta-pill mono">${formatHex(disasm.symbolAddress)} – ${formatHex(disasm.endAddress)}</span>
-            <span class="meta-pill">${disasm.size} B</span>
-            <span class="meta-pill">${disasm.insnCount} insn</span>
+            ${disasm.symbolAddress > 0 ? `<span class="meta-pill mono">${formatHex(disasm.symbolAddress)}</span>` : ''}
+            ${disasm.endAddress > disasm.symbolAddress ? `<span class="meta-pill mono">${formatHex(disasm.endAddress)}</span>` : ''}
+            ${disasm.size > 0 ? `<span class="meta-pill">${disasm.size} B</span>` : ''}
+            ${disasm.insnCount > 0 ? `<span class="meta-pill">${disasm.insnCount} insn</span>` : ''}
             <span class="badge ${disasm.engine === 'capstone' ? 'badge-go' : 'badge-unwind'}">${escapeHtml(disasm.engine)}</span>
           </div>
         </div>

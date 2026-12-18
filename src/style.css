@@ -920,13 +920,43 @@ textarea {
   padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
+}
+
+/* Children must never shrink inside the scroll column (overflow:hidden cards were clipped). */
+.detail-scroll > * {
+  flex-shrink: 0;
 }
 
 .detail-meta {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 12px;
+  min-height: min-content;
+  overflow: visible;
+}
+
+.detail-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  min-height: 40px;
+  overflow-x: visible;
+  overflow-y: visible;
+}
+
+.detail-pills .meta-pill,
+.detail-pills .badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+  line-height: normal;
+  height: auto;
+  max-height: none;
+  padding-top: 3px;
+  padding-bottom: 3px;
 }
 
 .detail-pkg { font-size: 12px; color: var(--muted); }
@@ -935,23 +965,28 @@ textarea {
   background: #0a0f18;
   border: 1px solid var(--border);
   border-radius: 12px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
 }
 
 .code-scroll {
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
+  width: max-content;
+  min-width: 100%;
   padding: 6px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
 }
 
 .code-line {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 2px 10px;
+  padding: 2px 10px 2px 0;
   min-width: max-content;
   font-size: 12px;
   line-height: 1.5;
+  white-space: nowrap;
   border-left: 2px solid transparent;
 }
 
@@ -960,11 +995,22 @@ textarea {
   border-left-color: var(--success);
 }
 
+/* Address gutter stays visible during horizontal scroll. */
 .code-addr {
   flex: 0 0 auto;
   min-width: 72px;
+  box-sizing: content-box;
+  padding: 0 8px 0 10px;
   font-size: 11px;
   color: #64748b;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background-color: #0a0f18;
+}
+
+.code-line.is-resolved .code-addr {
+  background-image: linear-gradient(rgba(52, 211, 153, 0.08), rgba(52, 211, 153, 0.08));
 }
 
 .code-mnem {
@@ -975,10 +1021,12 @@ textarea {
 }
 
 .code-ops {
+  flex: 0 0 auto;
   color: var(--text);
   white-space: nowrap;
 }
 
+/* Annotation sits inline after the operands, never over the instruction text. */
 .ann-pill {
   flex: 0 0 auto;
   white-space: nowrap;
@@ -986,7 +1034,8 @@ textarea {
   border-radius: 6px;
   font-size: 11px;
   border: 1px solid transparent;
-  margin-left: 4px;
+  margin-left: 10px;
+  position: static;
 }
 
 .ann-str {
@@ -1110,7 +1159,7 @@ textarea {
 .call-blocks {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 8px;
+  gap: 10px;
 }
 
 .call-block-summary {
