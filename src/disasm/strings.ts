@@ -1,8 +1,93 @@
 import type { IndexedStringHit } from '../types/worker';
 import type { ParsedElfFile } from '../parsers/elfParser';
-import { findSectionByVaddr, vaddrToOffset } from '../parsers/elfParser';
+import { findSectionByVaddr, PT_LOAD, vaddrToOffset } from '../parsers/elfParser';
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
+
+const MAX_STRING_HEADER_LEN = 8192;
+const MAX_CSTRING_LEN = 120;
+
+function isVaddrInPtLoad(elf: ParsedElfFile, vaddr: number): boolean {
+  for (const ph of elf.programHeaders) {
+    if (ph.type !== PT_LOAD) continue;
+    if (vaddr >= ph.vaddr && vaddr < ph.vaddr + ph.filesz) return true;
+  }
+  return false;
+}
+
+function isMostlyPrintable(slice: Uint8Array): boolean {
+  if (slice.length === 0) return false;
+  let printable = 0;
+  let i = 0;
+  while (i < slice.length) {
+    const b = slice[i];
+    if (isPrintableByte(b)) {
+      printable++;
+      i++;
+      continue;
+    }
+    // Valid UTF-8 multi-byte sequence counts as printable.
+    let seqLen = 0;
+    if (b >= 0xc2 && b <= 0xdf) seqLen = 2;
+    else if (b >= 0xe0 && b <= 0xef) seqLen = 3;
+    else if (b >= 0xf0 && b <= 0xf4) seqLen = 4;
+    if (seqLen > 0 && i + seqLen <= slice.length) {
+      let valid = true;
+      for (let k = 1; k < seqLen; k++) {
+        if ((slice[i + k] & 0xc0) !== 0x80) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        printable += seqLen;
+        i += seqLen;
+        continue;
+      }
+    }
+    i++;
+  }
+  return printable >= Math.ceil(slice.length * 0.8);
+}
+
+/**
+ * Go string values are StringHeader { Data uintptr, Len int } (16 bytes, little-endian).
+ * An ADRP+ADD pair in a Go binary usually points at the header, not at the characters.
+ * Read dataPtr (u64 @ +0) and len (u64 @ +8), validate them, then read exactly `len`
+ * bytes from dataPtr (never up to NUL). Returns null when the header is not plausible.
+ */
+function resolveGoStringHeader(
+  elf: ParsedElfFile,
+  vaddr: number,
+  maxLen: number,
+): ResolvedDataValue | null {
+  const off = vaddrToOffset(vaddr, elf.programHeaders, elf.sections);
+  if (off === null || off < 0 || off + 16 > elf.bytes.length) return null;
+
+  const le = elf.header.littleEndian;
+  const dataPtr = Number(elf.view.getBigUint64(off, le));
+  const len = Number(elf.view.getBigUint64(off + 8, le));
+
+  if (!Number.isFinite(dataPtr) || !Number.isFinite(len)) return null;
+  if (dataPtr <= 0 || len <= 0 || len > MAX_STRING_HEADER_LEN) return null;
+  if (!isVaddrInPtLoad(elf, dataPtr)) return null;
+
+  const dataOff = vaddrToOffset(dataPtr, elf.programHeaders, elf.sections);
+  if (dataOff === null || dataOff < 0 || dataOff + len > elf.bytes.length) return null;
+
+  const slice = elf.bytes.subarray(dataOff, dataOff + len);
+  if (!isMostlyPrintable(slice)) return null;
+
+  const decoded = textDecoder.decode(slice);
+  const { text, truncated } = sanitizePrintable(decoded, maxLen);
+  const sec = findSectionByVaddr(dataPtr, elf.sections);
+  return {
+    value: text,
+    encoding: 'utf8',
+    section: sec?.name || '.rodata/.data',
+    truncated,
+  };
+}
 
 export interface ResolvedDataValue {
   value: string;
@@ -56,6 +141,11 @@ export function resolveDataAtVaddr(
   const off = vaddrToOffset(vaddr, elf.programHeaders, elf.sections);
   if (off === null || off < 0 || off >= elf.bytes.length) return null;
 
+  // Bug 2 fix: in Go binaries ADRP+ADD usually points at a StringHeader
+  // {Data uintptr, Len int}, not at the characters. Resolve it first.
+  const headerResolved = resolveGoStringHeader(elf, vaddr, maxLen);
+  if (headerResolved) return headerResolved;
+
   // Prefer exact length from Go (ptr, len) string pair when plausible
   if (typeof explicitLen === 'number' && explicitLen >= 1 && explicitLen <= 512) {
     const sliceEnd = Math.min(elf.bytes.length, off + explicitLen);
@@ -80,7 +170,8 @@ export function resolveDataAtVaddr(
     }
   }
 
-  const cappedMax = Math.min(maxLen, 160);
+  // Fallback: bounded C-string, never more than 120 bytes, always marked truncated.
+  const cappedMax = Math.min(maxLen, MAX_CSTRING_LEN);
   const limit = Math.min(elf.bytes.length, off + cappedMax + 1);
   let end = off;
   let printableCount = 0;
@@ -114,7 +205,7 @@ export function resolveDataAtVaddr(
     const decoded = textDecoder.decode(slice);
     const { text, truncated } = sanitizePrintable(decoded, cappedMax);
     if (text.length >= 2) {
-      const isTruncated = truncated || reachedMax;
+      const isTruncated = true;
       return {
         value: isTruncated && !text.endsWith('…') ? `${text}…` : text,
         encoding: hasHighUtf8 ? 'utf8' : 'ascii',

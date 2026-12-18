@@ -67,7 +67,7 @@ function readUvarint(
     if (idx >= limit || idx >= bytes.length) return null;
     const b = bytes[idx];
     if (b < 0x80) {
-      return { value: x | (b << s), next: idx + 1 };
+      return { value: (x | (b << s)) >>> 0, next: idx + 1 };
     }
     x |= (b & 0x7f) << s;
     s += 7;
@@ -98,38 +98,53 @@ function sanitizeSourcePath(raw: string): string {
   return '';
 }
 
-function decodePcTableFileIndex(
+/**
+ * Decode a Go pc-value table (pctab) entry at `off` for the function starting at
+ * `entryPc`. Mirrors debug/gosym.LineTable.step/pcvalue:
+ *   uvdelta = uvarint; if uvdelta&1 != 0 -> ^(uvdelta>>1) else uvdelta>>1
+ *   pcdelta = uvarint * quantum
+ * Returns the value in effect at the first pc range (the function entry), or -1.
+ */
+function decodePcValueAtEntry(
   bytes: Uint8Array,
   pctabBase: number,
-  pcfileOff: number,
+  off: number,
   limit: number,
+  quantum: number,
 ): number {
-  if (pcfileOff <= 0) return -1;
-  let cursor = pctabBase + pcfileOff;
+  if (off <= 0) return -1;
+  let cursor = pctabBase + off;
   if (cursor < pctabBase || cursor >= limit) return -1;
 
   let val = -1;
   let steps = 0;
-  while (cursor < limit && steps < 128) {
+  while (cursor < limit && steps < 256) {
     steps++;
     const vd = readUvarint(bytes, cursor, limit);
     if (!vd) break;
-    if (vd.value === 0) break;
+    if (vd.value === 0 && steps > 1) break;
     cursor = vd.next;
     val += zigzagDecode(vd.value);
     const pd = readUvarint(bytes, cursor, limit);
     if (!pd) break;
     cursor = pd.next;
-    if (val >= 0) return val;
+    // pcdelta is in units of quantum; we only need the first range's value.
+    if (pd.value > 0 || quantum > 0) {
+      return val;
+    }
   }
-  return val >= 0 ? val : -1;
+  return val;
 }
 
+/**
+ * Decode the full line-number range for a function from its pcln pctab.
+ */
 function decodePcTableLineRange(
   bytes: Uint8Array,
   pctabBase: number,
   pclnOff: number,
   limit: number,
+  quantum: number,
 ): { lineStart: number; lineEnd: number } {
   if (pclnOff <= 0) return { lineStart: 0, lineEnd: 0 };
   let cursor = pctabBase + pclnOff;
@@ -139,11 +154,11 @@ function decodePcTableLineRange(
   let lineStart = 0;
   let lineEnd = 0;
   let steps = 0;
-  while (cursor < limit && steps < 2048) {
+  while (cursor < limit && steps < 4096) {
     steps++;
     const vd = readUvarint(bytes, cursor, limit);
     if (!vd) break;
-    if (vd.value === 0) break;
+    if (vd.value === 0 && steps > 1) break;
     cursor = vd.next;
     val += zigzagDecode(vd.value);
     const pd = readUvarint(bytes, cursor, limit);
@@ -153,6 +168,7 @@ function decodePcTableLineRange(
       if (lineStart === 0 || val < lineStart) lineStart = val;
       if (val > lineEnd) lineEnd = val;
     }
+    if (pd.value === 0) break;
   }
   return { lineStart, lineEnd };
 }
@@ -276,6 +292,7 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
         : 'unknown';
   const minLC = bytes[baseOffset + 6];
   const ptrSize = bytes[baseOffset + 7];
+  const quantum = minLC > 0 ? minLC : 1;
 
   const readPtr = (pos: number): number => {
     if (ptrSize === 8) {
@@ -284,6 +301,10 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     return view.getUint32(pos, le);
   };
 
+  // pcHeader layout (Go 1.18/1.19 and Go 1.20+):
+  // +0  magic (u32), +4 pad1, +5 pad2, +6 minLC, +7 ptrSize
+  // +8  nfunc, nfiles, textStart, funcnameOffset, cuOffset,
+  //     filetabOffset, pctabOffset, pclnOffset  (each ptrSize bytes)
   const p = ptrSize;
   const nfunc = readPtr(baseOffset + 8);
   const nfiles = readPtr(baseOffset + 8 + p);
@@ -314,7 +335,8 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     pctabOffset > 0 &&
     cuBase < tableEnd &&
     filetabBase < tableEnd &&
-    pctabBase < tableEnd;
+    pctabBase < tableEnd &&
+    pclnBase < tableEnd;
 
   const entryStride = 8;
   const entries: GopclntabSymbolEntry[] = [];
@@ -325,7 +347,7 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     warnings.push(`nfunc sangat besar (${nfunc}); dibatasi ke ${maxEntries} entri.`);
   }
 
-  // Go 1.20+ _func layout:
+  // Go 1.20+ _func layout (44 bytes):
   // +0  entryOff (uint32)
   // +4  nameOff  (int32)
   // +8  args     (int32)
@@ -335,9 +357,10 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   // +24 pcln     (uint32)
   // +28 npcdata  (uint32)
   // +32 cuOffset (uint32)
+  // +36 startLine (int32)
   for (let i = 0; i < maxEntries; i++) {
     const ftPos = pclnBase + i * entryStride;
-    if (ftPos + 16 > bytes.length) break;
+    if (ftPos + 16 > tableEnd) break;
 
     const entryOff = view.getUint32(ftPos, le);
     const funcOff = view.getUint32(ftPos + 4, le);
@@ -369,13 +392,21 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     let lineStart = 0;
     let lineEnd = 0;
 
-    if (canReadFileLine && funcDataPos + 36 <= tableEnd) {
+    if (canReadFileLine && funcDataPos + 40 <= tableEnd) {
       try {
         const pcfileOff = view.getUint32(funcDataPos + 20, le);
         const pclnFieldOff = view.getUint32(funcDataPos + 24, le);
         const funcCuIdx = view.getUint32(funcDataPos + 32, le);
+        const startLine = view.getInt32(funcDataPos + 36, le);
 
-        const fileIdx = decodePcTableFileIndex(bytes, pctabBase, pcfileOff, tableEnd);
+        // functab -> _func -> pcfile pctab -> cutab[cuOffset + val] -> filetab[offset]
+        const fileIdx = decodePcValueAtEntry(
+          bytes,
+          pctabBase,
+          pcfileOff,
+          tableEnd,
+          quantum,
+        );
         if (fileIdx >= 0) {
           const cutabPos = cuBase + (funcCuIdx + fileIdx) * 4;
           if (cutabPos >= cuBase && cutabPos + 4 <= tableEnd) {
@@ -390,9 +421,15 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
           }
         }
 
-        const lr = decodePcTableLineRange(bytes, pctabBase, pclnFieldOff, tableEnd);
-        lineStart = lr.lineStart;
-        lineEnd = lr.lineEnd;
+        const lr = decodePcTableLineRange(
+          bytes,
+          pctabBase,
+          pclnFieldOff,
+          tableEnd,
+          quantum,
+        );
+        lineStart = lr.lineStart || (startLine > 0 ? startLine : 0);
+        lineEnd = lr.lineEnd || lineStart;
 
         if (sourceFile || lineStart > 0) {
           functionsWithSourceInfo++;
