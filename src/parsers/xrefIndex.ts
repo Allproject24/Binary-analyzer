@@ -27,18 +27,43 @@ function derivePkgGroup(pkgName: string, mainPath: string): string {
   return pkgName;
 }
 
+/**
+ * Binary search for the symbol containing targetAddr in [address, endAddress).
+ */
+export function findContainingSymbol(
+  sortedSymbols: UnifiedSymbol[],
+  targetAddr: number,
+): UnifiedSymbol | null {
+  let lo = 0;
+  let hi = sortedSymbols.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = sortedSymbols[mid];
+    if (targetAddr >= s.address && targetAddr < s.endAddress) {
+      return s;
+    }
+    if (targetAddr < s.address) {
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return null;
+}
+
 export interface BinaryXrefIndexResult {
   callGraph: CallGraphSummary;
   stringXrefGroups: StringXrefGroupEntry[];
 }
 
 /**
- * Fast linear ARM64 scan over indexed symbols to build:
- *  - Caller/Callee adjacency lists from resolved BL/B targets
- *  - String XREF groups from ADRP+ADD, ADR, and LDR literal
- *
- * Uses raw 32-bit opcode decoding so 10–50 MB Go binaries finish quickly
- * inside the Web Worker without initializing Capstone for every function.
+ * Fix Bug 3 & Bug 4:
+ * - Uses full executable scan budget (2.5M instructions, up to 8 KB/func)
+ *   so 40+ MB ET_DYN Go libraries produce thousands of call graph edges.
+ * - Resolves BL/B targets via range binary search [entry, endAddress) in
+ *   addition to exact entry lookup.
+ * - Tracks MOVZ immediates to detect Go (ptr, len) string pairs and pass
+ *   explicitLen to resolveDataAtVaddr to avoid packed .rodata blobs.
  */
 export function buildBinaryXrefAndCallGraph(
   elf: ParsedElfFile,
@@ -59,15 +84,21 @@ export function buildBinaryXrefAndCallGraph(
     value: string;
     section: string;
     pkgGroup: string;
+    truncated: boolean;
     funcSet: Set<string>;
     functions: Array<{ file: string; name: string; addr: number }>;
     instructions: Array<{ func: string; pc: number }>;
   }
   const strMap = new Map<number, StrAcc>();
 
-  // Prioritize Go symbols first and cap total scanned instructions for smooth responsiveness
-  const maxTotalInsns = 220_000;
+  const maxTotalInsns = 2_500_000;
   let scannedInsns = 0;
+
+  const resolveBranchTarget = (target: number): UnifiedSymbol | null => {
+    const exact = symbolByAddr.get(target);
+    if (exact) return exact;
+    return findContainingSymbol(symbols, target);
+  };
 
   const recordEdge = (fromAddr: number, toAddr: number) => {
     if (fromAddr === toAddr) return;
@@ -94,12 +125,13 @@ export function buildBinaryXrefAndCallGraph(
     targetAddr: number,
     sym: UnifiedSymbol,
     pc: number,
+    explicitLen?: number,
   ) => {
     if (targetAddr <= 0) return;
     let acc = strMap.get(targetAddr);
     if (!acc) {
-      if (strMap.size >= 3500) return;
-      const resolved = resolveDataAtVaddr(elf, targetAddr, 120);
+      if (strMap.size >= 4000) return;
+      const resolved = resolveDataAtVaddr(elf, targetAddr, 120, explicitLen);
       if (!resolved || resolved.encoding === 'hex' || resolved.value.length < 3) {
         return;
       }
@@ -108,6 +140,7 @@ export function buildBinaryXrefAndCallGraph(
         value: resolved.value,
         section: resolved.section,
         pkgGroup: derivePkgGroup(sym.pkgName, mainPath),
+        truncated: resolved.truncated,
         funcSet: new Set(),
         functions: [],
         instructions: [],
@@ -128,9 +161,10 @@ export function buildBinaryXrefAndCallGraph(
     }
   };
 
-  // Track ADRP page base per register (x0..x31) within each function
   const adrpPage = new Float64Array(32);
   const adrpPc = new Float64Array(32);
+  const movzImm = new Int32Array(32);
+  const movzPc = new Float64Array(32);
 
   for (const sym of symbols) {
     if (scannedInsns >= maxTotalInsns) break;
@@ -139,12 +173,14 @@ export function buildBinaryXrefAndCallGraph(
     const fileOff = vaddrToOffset(sym.address, programHeaders, sections);
     if (fileOff === null || fileOff < 0 || fileOff + 4 > bytes.length) continue;
 
-    const maxBytes = Math.min(sym.size, 2048, bytes.length - fileOff);
+    const maxBytes = Math.min(sym.size, 8192, bytes.length - fileOff);
     const insnCount = Math.floor(maxBytes / 4);
     if (insnCount <= 0) continue;
 
     adrpPage.fill(-1);
     adrpPc.fill(-1);
+    movzImm.fill(-1);
+    movzPc.fill(-1);
 
     for (let i = 0; i < insnCount; i++) {
       if (scannedInsns >= maxTotalInsns) break;
@@ -158,13 +194,26 @@ export function buildBinaryXrefAndCallGraph(
       if ((u & 0xfc000000) === 0x94000000 || (u & 0xfc000000) === 0x14000000) {
         const imm26 = signExtend(u & 0x03ffffff, 26);
         const target = pc + imm26 * 4;
-        if (symbolByAddr.has(target)) {
-          recordEdge(sym.address, target);
+        const targetSym = resolveBranchTarget(target);
+        if (targetSym) {
+          recordEdge(sym.address, targetSym.address);
         }
         continue;
       }
 
-      // ADRP: 1 immlo[30:29] 10000 immhi[23:5] Rd[4:0]
+      // MOVZ (64/32-bit, hw=0) -> capture small string length candidates
+      if ((u & 0x7f800000) === 0x52800000) {
+        const hw = (u >>> 21) & 3;
+        const imm16 = (u >>> 5) & 0xffff;
+        const rd = u & 0x1f;
+        if (hw === 0 && imm16 >= 1 && imm16 <= 256 && rd < 31) {
+          movzImm[rd] = imm16;
+          movzPc[rd] = pc;
+        }
+        continue;
+      }
+
+      // ADRP
       if ((u & 0x9f000000) === 0x90000000) {
         const immlo = (u >>> 29) & 0x3;
         const immhi = (u >>> 5) & 0x7ffff;
@@ -175,13 +224,18 @@ export function buildBinaryXrefAndCallGraph(
         continue;
       }
 
-      // ADR: 0 immlo[30:29] 10000 immhi[23:5] Rd[4:0]
+      // ADR
       if ((u & 0x9f000000) === 0x10000000) {
         const immlo = (u >>> 29) & 0x3;
         const immhi = (u >>> 5) & 0x7ffff;
         const imm = signExtend((immhi << 2) | immlo, 21);
-        const target = pc + imm;
-        recordString(target, sym, pc);
+        const rd = u & 0x1f;
+        const lenReg = rd + 1 < 31 ? rd + 1 : -1;
+        const explicitLen =
+          lenReg >= 0 && movzImm[lenReg] > 0 && pc - movzPc[lenReg] <= 24
+            ? movzImm[lenReg]
+            : undefined;
+        recordString(pc + imm, sym, pc, explicitLen);
         continue;
       }
 
@@ -190,10 +244,16 @@ export function buildBinaryXrefAndCallGraph(
         const sh = (u >>> 22) & 1;
         const imm12 = (u >>> 10) & 0xfff;
         const rn = (u >>> 5) & 0x1f;
+        const rd = u & 0x1f;
         const prevPage = adrpPage[rn];
         if (prevPage >= 0 && pc - adrpPc[rn] <= 64) {
           const val = sh ? imm12 << 12 : imm12;
-          recordString(prevPage + val, sym, pc);
+          const lenReg = rd + 1 < 31 ? rd + 1 : -1;
+          const explicitLen =
+            lenReg >= 0 && movzImm[lenReg] > 0 && pc - movzPc[lenReg] <= 24
+              ? movzImm[lenReg]
+              : undefined;
+          recordString(prevPage + val, sym, pc, explicitLen);
         }
         continue;
       }
@@ -223,6 +283,7 @@ export function buildBinaryXrefAndCallGraph(
       addr: acc.addr,
       section: acc.section,
       pkgGroup: acc.pkgGroup,
+      truncated: acc.truncated,
       functions: acc.functions,
       instructions: acc.instructions,
     }));

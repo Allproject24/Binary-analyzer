@@ -90,7 +90,7 @@ export async function disassembleAndAnnotateFunction(
     targetAddr: number,
     fromAddr: number,
   ): { value: string; encoding: 'ascii' | 'utf8' | 'hex' } | null => {
-    const resolved = resolveDataAtVaddr(elf, targetAddr, 128);
+    const resolved = resolveDataAtVaddr(elf, targetAddr, 120);
     if (!resolved) return null;
     if (!seenStringAddrs.has(targetAddr)) {
       seenStringAddrs.add(targetAddr);
@@ -102,6 +102,7 @@ export async function disassembleAndAnnotateFunction(
         fromFunc: symbol.fullName,
         fromAddr,
         fromFile: symbol.sourceFile,
+        truncated: resolved.truncated,
       });
     }
     return resolved;

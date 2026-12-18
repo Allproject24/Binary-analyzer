@@ -6,6 +6,7 @@ import type {
 } from '../types/elf';
 import type { ParsedElfFile } from './elfParser';
 import {
+  PT_LOAD,
   readCString,
   safeToNumber,
   SHF_EXECINSTR,
@@ -157,59 +158,93 @@ function parseEhFrameUnwind(elf: ParsedElfFile): RawSymbol[] {
   return out;
 }
 
+/**
+ * Fix Bug 4: Scan ALL executable regions (PT_LOAD with PF_X=1, or SHF_EXECINSTR
+ * sections) up to 32 MB total so ET_DYN Go libraries like libaio.so (40+ MB)
+ * discover BL targets across the entire binary, not just the first 4 MB of .text.
+ */
 function scanBlTargets(
   elf: ParsedElfFile,
   existingAddrs: Set<number>,
 ): RawSymbol[] {
   const out: RawSymbol[] = [];
-  const { bytes, view, sections } = elf;
+  const { bytes, view, sections, programHeaders } = elf;
   const le = elf.header.littleEndian;
-  const textSec = elf.sectionByName.get('.text');
 
-  if (!textSec || textSec.size < 4 || textSec.offset + 4 > bytes.length) {
-    return out;
+  interface ExecRegion {
+    startVa: number;
+    endVa: number;
+    fileOff: number;
+    size: number;
   }
 
-  const textStart = textSec.addr;
-  const textEnd = textSec.addr + textSec.size;
-  const execRanges: Array<{ start: number; end: number }> = [];
+  const regions: ExecRegion[] = [];
   for (const s of sections) {
-    if ((s.flags & SHF_EXECINSTR) !== 0 && s.addr > 0 && s.size > 0) {
-      execRanges.push({ start: s.addr, end: s.addr + s.size });
+    if ((s.flags & SHF_EXECINSTR) !== 0 && s.addr > 0 && s.size >= 4) {
+      regions.push({
+        startVa: s.addr,
+        endVa: s.addr + s.size,
+        fileOff: s.offset,
+        size: s.size,
+      });
     }
   }
 
+  if (regions.length === 0) {
+    for (const ph of programHeaders) {
+      if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && ph.filesz >= 4) {
+        regions.push({
+          startVa: ph.vaddr,
+          endVa: ph.vaddr + ph.filesz,
+          fileOff: ph.offset,
+          size: ph.filesz,
+        });
+      }
+    }
+  }
+
+  if (regions.length === 0) return out;
+
   const inExec = (addr: number): boolean => {
-    for (const r of execRanges) {
-      if (addr >= r.start && addr < r.end) return true;
+    for (const r of regions) {
+      if (addr >= r.startVa && addr < r.endVa) return true;
     }
     return false;
   };
 
-  const maxBytes = Math.min(textSec.size, 4 * 1024 * 1024);
+  const maxTotalBytes = 32 * 1024 * 1024;
+  const maxDiscovered = 15_000;
+  let scannedBytes = 0;
   const discovered = new Set<number>();
 
-  for (let off = 0; off + 4 <= maxBytes; off += 4) {
-    const fileOff = textSec.offset + off;
-    if (fileOff + 4 > bytes.length) break;
-
-    const insn = view.getUint32(fileOff, le);
-    if ((insn & 0xfc000000) === 0x94000000) {
-      let imm26 = insn & 0x03ffffff;
-      if (imm26 & 0x02000000) imm26 -= 0x04000000;
-      const pc = textStart + off;
-      const target = pc + imm26 * 4;
-      if (
-        target >= textStart &&
-        target < textEnd &&
-        !existingAddrs.has(target) &&
-        !discovered.has(target) &&
-        inExec(target)
-      ) {
-        discovered.add(target);
-        if (discovered.size >= 5000) break;
+  for (const r of regions) {
+    if (scannedBytes >= maxTotalBytes || discovered.size >= maxDiscovered) break;
+    const regionLimit = Math.min(
+      r.size,
+      maxTotalBytes - scannedBytes,
+      Math.max(0, bytes.length - r.fileOff),
+    );
+    const aligned = regionLimit - (regionLimit % 4);
+    for (let off = 0; off < aligned; off += 4) {
+      const insn = view.getUint32(r.fileOff + off, le);
+      // BL imm26
+      if ((insn & 0xfc000000) === 0x94000000) {
+        let imm26 = insn & 0x03ffffff;
+        if (imm26 & 0x02000000) imm26 -= 0x04000000;
+        const pc = r.startVa + off;
+        const target = pc + imm26 * 4;
+        if (
+          target > 0 &&
+          !existingAddrs.has(target) &&
+          !discovered.has(target) &&
+          inExec(target)
+        ) {
+          discovered.add(target);
+          if (discovered.size >= maxDiscovered) break;
+        }
       }
     }
+    scannedBytes += aligned;
   }
 
   for (const target of discovered) {
@@ -350,7 +385,6 @@ export function mergeAndGroupSymbols(
     symbolByAddr.set(addr, unified);
   }
 
-  // Group by package and aggregate source files per package
   const pkgMap = new Map<string, { group: PackageGroup; fileCounts: Map<string, number> }>();
   for (const sym of symbols) {
     let entry = pkgMap.get(sym.pkgName);

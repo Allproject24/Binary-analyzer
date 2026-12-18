@@ -63,6 +63,13 @@ export async function ensureDisasmEngine(): Promise<{
   return { engine, error: lastInitError };
 }
 
+/**
+ * Disassemble entire ARM64 buffer from baseAddress to baseAddress + code.byteLength.
+ * Fixes Bug 2: Capstone stops immediately when it hits an ARMv8.3+/v8.5+ opcode
+ * such as BTI (hint #0x22) or PACIASP. When Capstone stops early before the end
+ * of the function, we decode the offending 4-byte word with the fallback decoder
+ * and resume Capstone at offset + 4 so every instruction is returned.
+ */
 export async function disassembleArm64(
   code: Uint8Array,
   baseAddress: number,
@@ -73,28 +80,73 @@ export async function disassembleArm64(
   warning: string | null;
 }> {
   const { engine, error } = await ensureDisasmEngine();
+  const totalBytes = Math.min(code.byteLength, maxInstructions * 4);
+  const alignedBytes = totalBytes - (totalBytes % 4);
+
+  if (alignedBytes <= 0) {
+    return { engine, instructions: [], warning: null };
+  }
 
   if (engine === 'capstone' && capstoneInstance) {
     try {
-      const cappedLen = Math.min(code.byteLength, maxInstructions * 4);
-      const slice = code.subarray(0, cappedLen);
-      const insns = capstoneInstance.disasm(slice, {
-        address: baseAddress,
-        count: maxInstructions,
-      });
-      const mapped: RawInstruction[] = insns.map((insn) => ({
-        address: Number(insn.address),
-        bytesHex: formatBytes(insn.bytes),
-        mnemonic: insn.mnemonic,
-        opStr: insn.opStr,
-        engine: 'capstone',
-      }));
-      return { engine: 'capstone', instructions: mapped, warning: null };
+      const out: RawInstruction[] = [];
+      let cursor = 0;
+      let fallbackCount = 0;
+
+      while (cursor + 4 <= alignedBytes && out.length < maxInstructions) {
+        const remaining = code.subarray(cursor, alignedBytes);
+        const remainingCount = Math.min(
+          maxInstructions - out.length,
+          Math.floor(remaining.byteLength / 4),
+        );
+
+        const insns = capstoneInstance.disasm(remaining, {
+          address: baseAddress + cursor,
+          count: remainingCount,
+        });
+
+        if (insns.length > 0) {
+          for (const insn of insns) {
+            out.push({
+              address: Number(insn.address),
+              bytesHex: formatBytes(insn.bytes),
+              mnemonic: insn.mnemonic,
+              opStr: insn.opStr,
+              engine: 'capstone',
+            });
+            cursor += insn.size || 4;
+            if (out.length >= maxInstructions) break;
+          }
+        } else {
+          // Capstone stopped at an unrecognized ARMv8.x word — decode 1 word via fallback & continue
+          const single = disassembleFallbackArm64(
+            code.subarray(cursor, cursor + 4),
+            baseAddress + cursor,
+            1,
+          );
+          if (single.length > 0) {
+            out.push(single[0]);
+            fallbackCount++;
+          }
+          cursor += 4;
+        }
+      }
+
+      const warn =
+        fallbackCount > 0
+          ? `${fallbackCount} instruksi ARMv8.x didekode via fallback agar seluruh rentang fungsi tampil.`
+          : null;
+
+      return { engine: 'capstone', instructions: out, warning: warn };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error runtime capstone-wasm';
       return {
         engine: 'fallback',
-        instructions: disassembleFallbackArm64(code, baseAddress, maxInstructions),
+        instructions: disassembleFallbackArm64(
+          code.subarray(0, alignedBytes),
+          baseAddress,
+          maxInstructions,
+        ),
         warning: `capstone-wasm gagal saat disassembly (${msg}); beralih ke fallback decoder.`,
       };
     }
@@ -102,7 +154,11 @@ export async function disassembleArm64(
 
   return {
     engine: 'fallback',
-    instructions: disassembleFallbackArm64(code, baseAddress, maxInstructions),
+    instructions: disassembleFallbackArm64(
+      code.subarray(0, alignedBytes),
+      baseAddress,
+      maxInstructions,
+    ),
     warning: error
       ? `Menggunakan fallback decoder ARM64 (${error}).`
       : null,

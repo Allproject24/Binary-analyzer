@@ -633,8 +633,8 @@ export function renderDetailView(
           <div class="detail-pkg mono truncate">${escapeHtml(disasm.pkgName)}</div>
           <div class="chip-wrap">
             ${
-              disasm.sourceFile
-                ? `<span class="meta-pill mono accent-text">${escapeHtml(formatSourceFileLine(disasm.sourceFile, disasm.lineStart, disasm.lineEnd))}</span>`
+              disasm.sourceFile && disasm.sourceFile.trim().length > 0
+                ? `<span class="meta-pill mono accent-text">${escapeHtml(formatSourceFileLine(disasm.sourceFile.trim(), disasm.lineStart, disasm.lineEnd))}</span>`
                 : ''
             }
             <span class="meta-pill mono">${formatHex(disasm.symbolAddress)} – ${formatHex(disasm.endAddress)}</span>
@@ -723,7 +723,7 @@ export function renderDetailView(
                           <span class="sym-addr mono">${formatHex(sx.address)}</span>
                           <span class="meta-pill mono">${escapeHtml(sx.section)}</span>
                         </div>
-                        <div class="str-val mono break-word">${escapeHtml(sx.value)}</div>
+                        <div class="str-val mono break-word">${escapeHtml(sx.value)}${sx.truncated ? ' <span class="muted tiny">(terpotong)</span>' : ''}</div>
                       </div>`,
                     )
                     .join('')}

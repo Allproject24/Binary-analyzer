@@ -174,6 +174,7 @@ function buildStringsXrefJson(
       string: string;
       addr: string;
       package_group: string;
+      truncated?: boolean;
       functions: Array<{ file: string; name: string; addr: string }>;
       instructions: Array<{ func: string; pc: string }>;
       _fnSet: Set<string>;
@@ -186,6 +187,7 @@ function buildStringsXrefJson(
       string: entry.string,
       addr: formatHex(entry.addr),
       package_group: entry.pkgGroup,
+      truncated: Boolean(entry.truncated),
       functions: entry.functions.map((f) => ({
         file: f.file,
         name: f.name,
@@ -209,6 +211,7 @@ function buildStringsXrefJson(
         string: sx.value,
         addr: formatHex(sx.address),
         package_group: 'other',
+        truncated: Boolean(sx.truncated),
         functions: [],
         instructions: [],
         _fnSet: new Set(),
