@@ -1,4 +1,5 @@
 import type {
+  CallGraphRef,
   DisasmFunctionResult,
   DisasmInstruction,
   StringXref,
@@ -32,6 +33,8 @@ export async function disassembleAndAnnotateFunction(
   symbol: UnifiedSymbol,
   symbolByAddr: Map<number, UnifiedSymbol>,
   maxInstructions = 2000,
+  knownCallers: CallGraphRef[] = [],
+  knownCallees: CallGraphRef[] = [],
 ): Promise<DisasmFunctionResult> {
   const warnings: string[] = [];
   const startAddr = symbol.address;
@@ -48,12 +51,17 @@ export async function disassembleAndAnnotateFunction(
       symbolAddress: startAddr,
       symbolName: symbol.fullName,
       pkgName: symbol.pkgName,
+      sourceFile: symbol.sourceFile,
+      lineStart: symbol.lineStart,
+      lineEnd: symbol.lineEnd,
       endAddress: endAddr,
       size: symbol.size,
       insnCount: 0,
       engine: 'fallback',
       instructions: [],
       stringsXref: [],
+      callers: knownCallers,
+      callees: knownCallees,
       warnings: [
         `Alamat 0x${startAddr.toString(16)} tidak dapat dipetakan ke offset berkas ELF.`,
       ],
@@ -70,11 +78,13 @@ export async function disassembleAndAnnotateFunction(
 
   if (warning) warnings.push(warning);
 
-  // Track ADRP page bases per register (valid across short windows)
   const adrpPages = new Map<string, { page: number; insnAddr: number }>();
   const annotated: DisasmInstruction[] = [];
   const stringsXref: StringXref[] = [];
   const seenStringAddrs = new Set<number>();
+
+  const calleeMap = new Map<number, CallGraphRef>();
+  for (const c of knownCallees) calleeMap.set(c.addr, c);
 
   const recordString = (
     targetAddr: number,
@@ -91,6 +101,7 @@ export async function disassembleAndAnnotateFunction(
         section: resolved.section,
         fromFunc: symbol.fullName,
         fromAddr,
+        fromFile: symbol.sourceFile,
       });
     }
     return resolved;
@@ -106,7 +117,6 @@ export async function disassembleAndAnnotateFunction(
     let refString: string | undefined;
     let refEncoding: 'ascii' | 'utf8' | 'hex' | undefined;
 
-    // 1. Branch targets: bl, b, b.cond
     if (mn === 'bl' || mn === 'b' || mn.startsWith('b.')) {
       const target = parseHexImmediate(ops);
       if (target !== null) {
@@ -115,13 +125,19 @@ export async function disassembleAndAnnotateFunction(
         if (sym) {
           targetSymbol = sym.fullName;
           annotation = `→ ${sym.fullName}`;
+          if ((mn === 'bl' || mn === 'b') && target !== startAddr && !calleeMap.has(target)) {
+            calleeMap.set(target, {
+              addr: target,
+              name: sym.fullName,
+              pkg: sym.pkgName,
+              file: sym.sourceFile,
+            });
+          }
         } else {
           annotation = `→ 0x${target.toString(16)}`;
         }
       }
-    }
-    // 2. CBZ/CBNZ/TBZ/TBNZ branch targets
-    else if (mn === 'cbz' || mn === 'cbnz' || mn === 'tbz' || mn === 'tbnz') {
+    } else if (mn === 'cbz' || mn === 'cbnz' || mn === 'tbz' || mn === 'tbnz') {
       const parts = ops.split(',');
       const last = parts[parts.length - 1];
       if (last) {
@@ -135,9 +151,7 @@ export async function disassembleAndAnnotateFunction(
           }
         }
       }
-    }
-    // 3. ADRP Rd, #page
-    else if (mn === 'adrp') {
+    } else if (mn === 'adrp') {
       const parts = ops.split(',');
       if (parts.length >= 2) {
         const reg = normalizeReg(parts[0]);
@@ -146,9 +160,7 @@ export async function disassembleAndAnnotateFunction(
           adrpPages.set(reg, { page, insnAddr: insn.address });
         }
       }
-    }
-    // 4. ADR Rd, #target
-    else if (mn === 'adr') {
+    } else if (mn === 'adr') {
       const parts = ops.split(',');
       if (parts.length >= 2) {
         const target = parseHexImmediate(parts[1]);
@@ -165,9 +177,7 @@ export async function disassembleAndAnnotateFunction(
           }
         }
       }
-    }
-    // 5. ADD Rd, Rn, #imm12 paired with ADRP
-    else if (mn === 'add') {
+    } else if (mn === 'add') {
       const parts = ops.split(',');
       if (parts.length >= 3) {
         const rn = normalizeReg(parts[1]);
@@ -189,9 +199,7 @@ export async function disassembleAndAnnotateFunction(
           }
         }
       }
-    }
-    // 6. LDR literal or ADRP + LDR [Rn, #off]
-    else if (mn === 'ldr' || mn === 'ldrb' || mn === 'ldrh') {
+    } else if (mn === 'ldr' || mn === 'ldrb' || mn === 'ldrh') {
       const bracketIdx = ops.indexOf('[');
       if (bracketIdx >= 0) {
         const inside = ops.slice(bracketIdx + 1).replace(/\]!?.*$/, '');
@@ -252,12 +260,17 @@ export async function disassembleAndAnnotateFunction(
     symbolAddress: startAddr,
     symbolName: symbol.fullName,
     pkgName: symbol.pkgName,
+    sourceFile: symbol.sourceFile,
+    lineStart: symbol.lineStart,
+    lineEnd: symbol.lineEnd,
     endAddress: endAddr,
     size: available,
     insnCount: annotated.length,
     engine,
     instructions: annotated,
     stringsXref,
+    callers: knownCallers,
+    callees: Array.from(calleeMap.values()),
     warnings,
   };
 }

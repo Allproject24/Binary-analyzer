@@ -19,9 +19,30 @@ export interface SymbolizeHit {
   offset: number;
 }
 
+function formatSourceFileLine(
+  sourceFile: string,
+  lineStart: number,
+  lineEnd: number,
+): string {
+  if (!sourceFile) return '';
+  if (lineStart > 0 && lineEnd > lineStart) {
+    return `${sourceFile}:${lineStart}-${lineEnd}`;
+  }
+  if (lineStart > 0) {
+    return `${sourceFile}:${lineStart}`;
+  }
+  return sourceFile;
+}
+
+function shortFileName(path: string): string {
+  if (!path) return '';
+  const idx = path.lastIndexOf('/');
+  return idx >= 0 ? path.slice(idx + 1) : path;
+}
+
 export function renderOverview(file: ActiveFileState): string {
   const { summary } = file;
-  const { header, buildInfo, gopclntab, sourceCounts } = summary;
+  const { header, buildInfo, gopclntab, sourceCounts, callGraph } = summary;
   const deps = buildInfo.modules.filter((m) => m.kind === 'dep');
 
   const warningsHtml =
@@ -84,9 +105,9 @@ export function renderOverview(file: ActiveFileState): string {
           <div class="stat-sub">${summary.elapsedMs} ms parse</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Target ELF</div>
-          <div class="stat-value mono stat-value-sm">${escapeHtml(header.eMachineName.replace(/^EM_/, ''))}</div>
-          <div class="stat-sub">${escapeHtml(header.eiClass)} · ${escapeHtml(header.eTypeName)}</div>
+          <div class="stat-label">Call Graph</div>
+          <div class="stat-value">${formatNumber(callGraph.edgeCount)}</div>
+          <div class="stat-sub">${formatNumber(callGraph.nodeCount)} node edge</div>
         </div>
       </div>
 
@@ -110,6 +131,10 @@ export function renderOverview(file: ActiveFileState): string {
         <section class="section">
           <div class="section-heading">Header ELF64</div>
           <div class="card kv-card">
+            <div class="kv-row">
+              <span class="kv-k">Target</span>
+              <span class="kv-v mono">${escapeHtml(header.eMachineName)} (${escapeHtml(header.eiClass)} · ${escapeHtml(header.eTypeName)})</span>
+            </div>
             <div class="kv-row">
               <span class="kv-k">Entry Point</span>
               <span class="kv-v mono">${formatHex(header.eEntry)}</span>
@@ -180,6 +205,8 @@ export function renderOverview(file: ActiveFileState): string {
                 <div class="kv-row"><span class="kv-k">Magic / Format</span><span class="kv-v mono">${escapeHtml(gopclntab.magic)} (${escapeHtml(gopclntab.goFormat)})</span></div>
                 <div class="kv-row"><span class="kv-k">Lokasi</span><span class="kv-v mono">${escapeHtml(gopclntab.source)} @ ${formatHex(gopclntab.offset)}</span></div>
                 <div class="kv-row"><span class="kv-k">Fungsi / File</span><span class="kv-v mono">${formatNumber(gopclntab.nfunc)} / ${formatNumber(gopclntab.nfiles)}</span></div>
+                <div class="kv-row"><span class="kv-k">Info file:line</span><span class="kv-v mono">${formatNumber(gopclntab.functionsWithSourceInfo)} fungsi</span></div>
+                <div class="kv-row"><span class="kv-k">String XREF</span><span class="kv-v mono">${formatNumber(summary.stringXrefGroups.length)} string</span></div>
                 <div class="kv-row"><span class="kv-k">textStart</span><span class="kv-v mono">${formatHex(gopclntab.textStart)}</span></div>
               </div>
             </section>`
@@ -213,6 +240,9 @@ export function createSymbolRowElement(
   }
 
   const pkgText = fileName ? `${fileName} · ${sym.pkgName}` : sym.pkgName;
+  const fileLabel = sym.sourceFile
+    ? ` · ${shortFileName(sym.sourceFile)}${sym.lineStart > 0 ? `:${sym.lineStart}` : ''}`
+    : '';
   btn.innerHTML = `
     <div class="sym-line1">
       <span class="sym-addr mono">${formatHex(sym.address)}</span>
@@ -220,7 +250,7 @@ export function createSymbolRowElement(
     </div>
     <div class="sym-line2">${escapeHtml(sym.funcName)}</div>
     <div class="sym-line3">
-      <span class="sym-pkg mono">${escapeHtml(pkgText)}</span>
+      <span class="sym-pkg mono">${escapeHtml(pkgText)}${escapeHtml(fileLabel)}</span>
       <span class="sym-meta mono">${sym.size}B · ${sym.insnCount}i</span>
     </div>
   `;
@@ -252,6 +282,29 @@ export function renderSymbolsShell(
     ),
   ].join('');
 
+  const selectedPkgObj = filter.pkg
+    ? summary.packages.find((p) => p.name === filter.pkg)
+    : null;
+  const pkgFilesPanel =
+    selectedPkgObj && selectedPkgObj.files.length > 0
+      ? `<details class="card pkg-files-panel" open>
+          <summary class="pkg-files-summary">
+            <span class="mono truncate">${escapeHtml(selectedPkgObj.name)}</span>
+            <span class="meta-pill">${selectedPkgObj.files.length} file .go</span>
+          </summary>
+          <div class="pkg-files-body">
+            ${selectedPkgObj.files
+              .map(
+                (f) => `<div class="mod-row">
+                  <span class="mod-path mono truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+                  <span class="mod-ver mono">${f.functions} fn</span>
+                </div>`,
+              )
+              .join('')}
+          </div>
+        </details>`
+      : '';
+
   const showCross = filter.crossFile && filter.query.trim().length > 0;
   const hasMore = shownCount < totalCount;
 
@@ -267,7 +320,7 @@ export function renderSymbolsShell(
             id="search-input"
             type="search"
             class="search-input"
-            placeholder="Cari fungsi, paket, 0x…, string…"
+            placeholder="Cari fungsi, paket, 0x…, file.go…"
             value="${escapeHtml(filter.query)}"
             autocomplete="off"
             autocapitalize="none"
@@ -305,6 +358,8 @@ export function renderSymbolsShell(
         </div>
       </div>
 
+      ${pkgFilesPanel}
+
       <div id="symbols-list" class="sym-list"></div>
 
       <div id="symbols-footer" class="list-footer">
@@ -324,6 +379,54 @@ export function renderStringsView(
   query: string,
   loading: boolean,
 ): string {
+  const grouped = new Map<string, IndexedStringHit[]>();
+  for (const h of hits) {
+    const grp = h.pkgGroup || 'data/raw';
+    let list = grouped.get(grp);
+    if (!list) {
+      list = [];
+      grouped.set(grp, list);
+    }
+    list.push(h);
+  }
+
+  const groupsHtml = Array.from(grouped.entries())
+    .map(
+      ([grp, items]) => `
+      <div class="xref-group-head mono">${escapeHtml(grp)} <span class="muted">(${items.length})</span></div>
+      ${items
+        .map((h) => {
+          const refCount = h.xref?.functions.length ?? 0;
+          const refsHtml =
+            h.xref && refCount > 0
+              ? `<div class="xref-refs">
+                  ${h.xref.functions
+                    .map((fn) => {
+                      const inst = h.xref?.instructions.find((ins) => ins.func === fn.name);
+                      return `<button type="button" class="xref-fn-btn" data-action="open-disasm" data-addr="${fn.addr}">
+                        <span class="mono truncate">${escapeHtml(fn.name)}</span>
+                        <span class="mono muted tiny">${inst ? formatHex(inst.pc) : formatHex(fn.addr)}</span>
+                      </button>`;
+                    })
+                    .join('')}
+                </div>`
+              : `<div class="xref-refs muted tiny">Tidak ada xref instruksi langsung terindeks.</div>`;
+
+          return `<details class="str-row">
+            <summary class="str-summary">
+              <div class="str-row-top">
+                <span class="sym-addr mono">${formatHex(h.address)}</span>
+                <span class="meta-pill mono">${refCount > 0 ? `${refCount} fn` : escapeHtml(h.section)}</span>
+              </div>
+              <div class="str-val mono truncate">${escapeHtml(h.value)}</div>
+            </summary>
+            ${refsHtml}
+          </details>`;
+        })
+        .join('')}`,
+    )
+    .join('');
+
   return `
     <div class="view-enter">
       <div class="sticky-controls">
@@ -337,7 +440,7 @@ export function renderStringsView(
               id="strings-search-input"
               type="search"
               class="search-input"
-              placeholder="Cari teks di .rodata / .data…"
+              placeholder="Cari teks atau prefix paket…"
               value="${escapeHtml(query)}"
               autocomplete="off"
             />
@@ -348,7 +451,7 @@ export function renderStringsView(
         </div>
         <div class="list-status">
           <span><strong>${hits.length}</strong> string</span>
-          <span>Maks. 400 hasil</span>
+          <span>Tap string untuk lihat fungsi perujuk</span>
         </div>
       </div>
 
@@ -357,18 +460,8 @@ export function renderStringsView(
           loading
             ? `<div class="center-state"><div class="spinner"></div><p>Memindai section data…</p></div>`
             : hits.length > 0
-              ? hits
-                  .map(
-                    (h) => `<div class="str-row">
-                      <div class="str-row-top">
-                        <span class="sym-addr mono">${formatHex(h.address)}</span>
-                        <span class="meta-pill mono">${escapeHtml(h.section)}</span>
-                      </div>
-                      <div class="str-val mono truncate">${escapeHtml(h.value)}</div>
-                    </div>`,
-                  )
-                  .join('')
-              : `<div class="center-state">Tekan <strong>Cari</strong> untuk memindai string printable di <code>.rodata</code>/<code>.data</code>.</div>`
+              ? groupsHtml
+              : `<div class="center-state">Tekan <strong>Cari</strong> untuk memuat string &amp; XREF (dikelompokkan per module path).</div>`
         }
       </div>
     </div>
@@ -452,7 +545,7 @@ export function renderExportView(
         <div class="card card-pad-sm stack-12">
           <div class="export-head">
             <div class="export-file mono truncate">${escapeHtml(file.fileName)}</div>
-            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${cachedCount} fungsi ter-cache</div>
+            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${cachedCount} fungsi ter-cache · ${formatNumber(summary.callGraph.edgeCount)} edge call graph</div>
           </div>
 
           <div class="check-list">
@@ -460,35 +553,42 @@ export function renderExportView(
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">report.json</div>
-                <div class="muted tiny">Header ELF64, SHA-256, buildinfo &amp; statistik</div>
+                <div class="muted tiny">Header ELF64, SHA-256, buildinfo, statistik &amp; call graph</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">symbols.csv</div>
-                <div class="muted tiny">${formatNumber(summary.symbols.length)} simbol terdeduplikasi</div>
+                <div class="muted tiny">${formatNumber(summary.symbols.length)} simbol + kolom file, line_start, line_end</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">strings_xref.json</div>
-                <div class="muted tiny">Referensi silang string &amp; konstanta</div>
+                <div class="muted tiny">Skema lengkap: string, addr, functions, instructions</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
-                <div class="check-name mono">disasm_resolved.md / .txt</div>
-                <div class="muted tiny">Disassembly ARM64 teranotasi</div>
+                <div class="check-name mono">callgraph.json</div>
+                <div class="muted tiny">Adjacency list nodes &amp; edges caller → callee</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
-                <div class="check-name mono">skeleton/</div>
-                <div class="muted tiny"><code>go.mod</code>, deklarasi <code>.go</code>, dan <code>_arm64.s</code> per paket</div>
+                <div class="check-name mono">packages.json</div>
+                <div class="muted tiny">Daftar paket Go, file sumber .go &amp; jumlah fungsi</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">disasm_resolved.md / .txt &amp; skeleton/</div>
+                <div class="muted tiny">Disassembly ARM64 teranotasi, <code>go.mod</code>, <code>.go</code>, <code>_arm64.s</code></div>
               </div>
             </div>
           </div>
@@ -532,11 +632,58 @@ export function renderDetailView(
         <div class="card card-pad-sm detail-meta">
           <div class="detail-pkg mono truncate">${escapeHtml(disasm.pkgName)}</div>
           <div class="chip-wrap">
+            ${
+              disasm.sourceFile
+                ? `<span class="meta-pill mono accent-text">${escapeHtml(formatSourceFileLine(disasm.sourceFile, disasm.lineStart, disasm.lineEnd))}</span>`
+                : ''
+            }
             <span class="meta-pill mono">${formatHex(disasm.symbolAddress)} – ${formatHex(disasm.endAddress)}</span>
             <span class="meta-pill">${disasm.size} B</span>
             <span class="meta-pill">${disasm.insnCount} insn</span>
             <span class="badge ${disasm.engine === 'capstone' ? 'badge-go' : 'badge-unwind'}">${escapeHtml(disasm.engine)}</span>
           </div>
+        </div>
+
+        <div class="call-blocks">
+          <details class="card call-block">
+            <summary class="call-block-summary">
+              <span>Caller (${disasm.callers.length})</span>
+            </summary>
+            <div class="call-block-body">
+              ${
+                disasm.callers.length > 0
+                  ? disasm.callers
+                      .map(
+                        (c) => `<button type="button" class="xref-fn-btn" data-action="open-disasm" data-addr="${c.addr}">
+                          <span class="mono truncate">${escapeHtml(c.name)}</span>
+                          <span class="mono muted tiny">${formatHex(c.addr)}</span>
+                        </button>`,
+                      )
+                      .join('')
+                  : '<div class="muted tiny call-empty">Tidak ada caller terindeks.</div>'
+              }
+            </div>
+          </details>
+
+          <details class="card call-block">
+            <summary class="call-block-summary">
+              <span>Callee (${disasm.callees.length})</span>
+            </summary>
+            <div class="call-block-body">
+              ${
+                disasm.callees.length > 0
+                  ? disasm.callees
+                      .map(
+                        (c) => `<button type="button" class="xref-fn-btn" data-action="open-disasm" data-addr="${c.addr}">
+                          <span class="mono truncate">${escapeHtml(c.name)}</span>
+                          <span class="mono muted tiny">${formatHex(c.addr)}</span>
+                        </button>`,
+                      )
+                      .join('')
+                  : '<div class="muted tiny call-empty">Tidak ada callee ter-resolve.</div>'
+              }
+            </div>
+          </details>
         </div>
 
         <div class="code-viewer" role="region" aria-label="Disassembly ARM64">
@@ -602,7 +749,6 @@ export function renderDetailView(
   `;
 }
 
-// Type guard helper for CrossFileSearchResult rendering in app.ts
 export function getSymbolDisplayData(
   item: UnifiedSymbol | CrossFileSearchResult,
 ): { sym: UnifiedSymbol; fileId?: string; fileName?: string } {

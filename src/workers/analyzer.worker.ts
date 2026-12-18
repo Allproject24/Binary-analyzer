@@ -1,11 +1,19 @@
 /// <reference lib="webworker" />
 
-import type { AnalysisSummary, DisasmFunctionResult, StringXref, UnifiedSymbol } from '../types/elf';
-import type { WorkerRequest, WorkerResponse } from '../types/worker';
+import type {
+  AnalysisSummary,
+  CallGraphRef,
+  DisasmFunctionResult,
+  StringXref,
+  StringXrefGroupEntry,
+  UnifiedSymbol,
+} from '../types/elf';
+import type { IndexedStringHit, WorkerRequest, WorkerResponse } from '../types/worker';
 import { parseElfBuffer, type ParsedElfFile } from '../parsers/elfParser';
 import { parseGoBuildInfo } from '../parsers/goBuildInfo';
 import { parseGopclntab } from '../parsers/gopclntab';
 import { mergeAndGroupSymbols } from '../parsers/symbols';
+import { buildBinaryXrefAndCallGraph } from '../parsers/xrefIndex';
 import { disassembleAndAnnotateFunction } from '../disasm/annotator';
 import { extractStringsIndex } from '../disasm/strings';
 
@@ -15,12 +23,32 @@ interface WorkerFileContext {
   elf: ParsedElfFile;
   summary: AnalysisSummary;
   symbolByAddr: Map<number, UnifiedSymbol>;
+  xrefByAddr: Map<number, StringXrefGroupEntry>;
 }
 
 const files = new Map<string, WorkerFileContext>();
 
 function post(msg: WorkerResponse): void {
   self.postMessage(msg);
+}
+
+function toCallRefs(
+  addrs: number[] | undefined,
+  symbolByAddr: Map<number, UnifiedSymbol>,
+): CallGraphRef[] {
+  if (!addrs || addrs.length === 0) return [];
+  const refs: CallGraphRef[] = [];
+  for (const addr of addrs) {
+    const sym = symbolByAddr.get(addr);
+    if (!sym) continue;
+    refs.push({
+      addr: sym.address,
+      name: sym.fullName,
+      pkg: sym.pkgName,
+      file: sym.sourceFile,
+    });
+  }
+  return refs;
 }
 
 self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
@@ -45,7 +73,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         requestId: req.requestId,
         fileId: req.fileId,
         stage: 'Membaca metadata .go.buildinfo…',
-        percent: 38,
+        percent: 32,
       });
       const buildInfo = parseGoBuildInfo(elf);
 
@@ -53,8 +81,8 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         type: 'PROGRESS',
         requestId: req.requestId,
         fileId: req.fileId,
-        stage: 'Mem-parse tabel .gopclntab (Go 1.18–1.26)…',
-        percent: 62,
+        stage: 'Mem-parse .gopclntab & file:line…',
+        percent: 52,
       });
       const pclntab = parseGopclntab(elf);
 
@@ -62,10 +90,29 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         type: 'PROGRESS',
         requestId: req.requestId,
         fileId: req.fileId,
-        stage: 'Menggabungkan simbol & mengelompokkan paket…',
-        percent: 86,
+        stage: 'Menggabungkan simbol & metadata paket…',
+        percent: 72,
       });
       const merged = mergeAndGroupSymbols(elf, pclntab.entries);
+
+      post({
+        type: 'PROGRESS',
+        requestId: req.requestId,
+        fileId: req.fileId,
+        stage: 'Membangun indeks call graph & string xref…',
+        percent: 88,
+      });
+      const xrefIdx = buildBinaryXrefAndCallGraph(
+        elf,
+        merged.symbols,
+        merged.symbolByAddr,
+        buildInfo.mainPath,
+      );
+
+      const xrefByAddr = new Map<number, StringXrefGroupEntry>();
+      for (const entry of xrefIdx.stringXrefGroups) {
+        xrefByAddr.set(entry.addr, entry);
+      }
 
       const warnings = [...elf.warnings, ...pclntab.warnings];
       const elapsedMs = Math.round(performance.now() - t0);
@@ -82,10 +129,12 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         symbols: merged.symbols,
         packages: merged.packages,
         sourceCounts: merged.sourceCounts,
+        callGraph: xrefIdx.callGraph,
+        stringXrefGroups: xrefIdx.stringXrefGroups,
         elapsedMs,
         warnings,
         disasmEngine: 'pending',
-        stringsCount: 0,
+        stringsCount: xrefIdx.stringXrefGroups.length,
       };
 
       files.set(req.fileId, {
@@ -94,6 +143,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         elf,
         summary,
         symbolByAddr: merged.symbolByAddr,
+        xrefByAddr,
       });
 
       post({
@@ -123,12 +173,17 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         );
       }
 
+      const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.symbolByAddr);
+      const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.symbolByAddr);
+
       const result = await disassembleAndAnnotateFunction(
         req.fileId,
         ctx.elf,
         sym,
         ctx.symbolByAddr,
         req.maxInstructions ?? 2000,
+        callers,
+        callees,
       );
 
       post({
@@ -158,12 +213,17 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         if (!sym) continue;
 
         const remaining = Math.max(16, maxTotal - totalInsns);
+        const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.symbolByAddr);
+        const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.symbolByAddr);
+
         const res = await disassembleAndAnnotateFunction(
           req.fileId,
           ctx.elf,
           sym,
           ctx.symbolByAddr,
           Math.min(maxPerFunc, remaining),
+          callers,
+          callees,
         );
         results.push(res);
         totalInsns += res.insnCount;
@@ -196,11 +256,45 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
       const ctx = files.get(req.fileId);
       if (!ctx) throw new Error('Konteks berkas tidak ditemukan di worker.');
 
-      const hits = extractStringsIndex(
-        ctx.elf,
-        req.query ?? '',
-        req.limit ?? 400,
-      );
+      const q = (req.query ?? '').trim().toLowerCase();
+      const limit = req.limit ?? 400;
+
+      // Combine indexed XREF strings (with referencing functions) first, then raw scan hits
+      const hits: IndexedStringHit[] = [];
+      const seenAddrs = new Set<number>();
+
+      for (const entry of ctx.summary.stringXrefGroups) {
+        if (
+          !q ||
+          entry.string.toLowerCase().includes(q) ||
+          entry.pkgGroup.toLowerCase().includes(q)
+        ) {
+          hits.push({
+            address: entry.addr,
+            value: entry.string,
+            section: entry.section,
+            encoding: 'utf8',
+            pkgGroup: entry.pkgGroup,
+            xref: entry,
+          });
+          seenAddrs.add(entry.addr);
+          if (hits.length >= limit) break;
+        }
+      }
+
+      if (hits.length < limit) {
+        const rawHits = extractStringsIndex(ctx.elf, q, limit - hits.length);
+        for (const rh of rawHits) {
+          if (seenAddrs.has(rh.address)) continue;
+          const xref = ctx.xrefByAddr.get(rh.address);
+          hits.push({
+            ...rh,
+            pkgGroup: xref?.pkgGroup,
+            xref,
+          });
+          if (hits.length >= limit) break;
+        }
+      }
 
       post({
         type: 'STRINGS_INDEX_DONE',

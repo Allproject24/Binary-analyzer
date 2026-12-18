@@ -2,6 +2,7 @@ import type {
   AnalysisSummary,
   DisasmFunctionResult,
   StringXref,
+  StringXrefGroupEntry,
   UnifiedSymbol,
 } from './elf';
 
@@ -46,6 +47,8 @@ export interface IndexedStringHit {
   value: string;
   section: string;
   encoding: 'ascii' | 'utf8';
+  pkgGroup?: string;
+  xref?: StringXrefGroupEntry;
 }
 
 export type WorkerResponse =

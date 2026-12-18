@@ -8,6 +8,9 @@ export interface GopclntabSymbolEntry {
   fullName: string;
   pkgName: string;
   funcName: string;
+  sourceFile: string;
+  lineStart: number;
+  lineEnd: number;
 }
 
 export interface GopclntabParseResult {
@@ -26,12 +29,10 @@ export function splitGoSymbolName(fullName: string): {
 } {
   if (!fullName) return { pkgName: 'unknown', funcName: 'unknown' };
 
-  // Handle Go compiler generated prefixes
   if (fullName.startsWith('type:.') || fullName.startsWith('go:.')) {
     return { pkgName: 'runtime/type', funcName: fullName };
   }
 
-  // Find last '/' to keep module path intact, then find first '.' after '/'
   const lastSlash = fullName.lastIndexOf('/');
   const searchStart = lastSlash >= 0 ? lastSlash + 1 : 0;
   const dotIdx = fullName.indexOf('.', searchStart);
@@ -54,6 +55,94 @@ export function splitGoSymbolName(fullName: string): {
   return { pkgName: 'global', funcName: fullName };
 }
 
+function readUvarint(
+  bytes: Uint8Array,
+  offset: number,
+  limit: number,
+): { value: number; next: number } | null {
+  let x = 0;
+  let s = 0;
+  for (let i = 0; i < 6; i++) {
+    const idx = offset + i;
+    if (idx >= limit || idx >= bytes.length) return null;
+    const b = bytes[idx];
+    if (b < 0x80) {
+      return { value: x | (b << s), next: idx + 1 };
+    }
+    x |= (b & 0x7f) << s;
+    s += 7;
+  }
+  return null;
+}
+
+function zigzagDecode(u: number): number {
+  return (u >>> 1) ^ -(u & 1);
+}
+
+/**
+ * Decode Go pctab value stream (Go 1.18–1.26) for pcfile (first file index)
+ * or pcln (min/max line number). Defensively capped so malformed streams
+ * cannot hang or crash.
+ */
+function decodePcTableFileIndex(
+  bytes: Uint8Array,
+  pctabBase: number,
+  pcfileOff: number,
+  limit: number,
+): number {
+  if (pcfileOff <= 0) return -1;
+  let cursor = pctabBase + pcfileOff;
+  if (cursor >= limit) return -1;
+
+  let val = -1;
+  let steps = 0;
+  while (cursor < limit && steps < 64) {
+    steps++;
+    const vd = readUvarint(bytes, cursor, limit);
+    if (!vd) break;
+    if (vd.value === 0 && steps > 1) break;
+    cursor = vd.next;
+    val += zigzagDecode(vd.value);
+    const pd = readUvarint(bytes, cursor, limit);
+    if (!pd) break;
+    cursor = pd.next;
+    if (val >= 0) return val;
+  }
+  return val >= 0 ? val : -1;
+}
+
+function decodePcTableLineRange(
+  bytes: Uint8Array,
+  pctabBase: number,
+  pclnOff: number,
+  limit: number,
+): { lineStart: number; lineEnd: number } {
+  if (pclnOff <= 0) return { lineStart: 0, lineEnd: 0 };
+  let cursor = pctabBase + pclnOff;
+  if (cursor >= limit) return { lineStart: 0, lineEnd: 0 };
+
+  let val = -1;
+  let lineStart = 0;
+  let lineEnd = 0;
+  let steps = 0;
+  while (cursor < limit && steps < 1024) {
+    steps++;
+    const vd = readUvarint(bytes, cursor, limit);
+    if (!vd) break;
+    if (vd.value === 0 && steps > 1) break;
+    cursor = vd.next;
+    val += zigzagDecode(vd.value);
+    const pd = readUvarint(bytes, cursor, limit);
+    if (!pd) break;
+    cursor = pd.next;
+    if (val > 0 && val < 2_000_000) {
+      if (lineStart === 0 || val < lineStart) lineStart = val;
+      if (val > lineEnd) lineEnd = val;
+    }
+  }
+  return { lineStart, lineEnd };
+}
+
 function isPlausiblePcHeader(
   bytes: Uint8Array,
   view: DataView,
@@ -70,7 +159,6 @@ function isPlausiblePcHeader(
 
   const minLC = bytes[off + 6];
   const ptrSize = bytes[off + 7];
-  // ARM64 uses minLC=4, ptrSize=8 (allow 1/2/4 and 4/8 broadly)
   if ((minLC !== 1 && minLC !== 2 && minLC !== 4) || (ptrSize !== 4 && ptrSize !== 8)) {
     return false;
   }
@@ -122,6 +210,7 @@ function emptyMeta(): GopclntabMeta {
     filetabOffset: 0,
     pctabOffset: 0,
     pclnOffset: 0,
+    functionsWithSourceInfo: 0,
   };
 }
 
@@ -146,7 +235,6 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   }
 
   if (baseOffset < 0) {
-    // Magic scan across 4-byte aligned offsets (fast for 10-50 MB)
     const limit = bytes.length - 64;
     for (let off = 0; off <= limit; off += 4) {
       const val = view.getUint32(off, le);
@@ -182,17 +270,6 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     return view.getUint32(pos, le);
   };
 
-  // pcHeader layout (Go 1.18–1.26):
-  // +0:  uint32 magic
-  // +4:  uint8  pad1, pad2, minLC, ptrSize
-  // +8:  uintptr nfunc
-  // +8+1p: nfiles
-  // +8+2p: textStart
-  // +8+3p: funcnameOffset
-  // +8+4p: cuOffset
-  // +8+5p: filetabOffset
-  // +8+6p: pctabOffset
-  // +8+7p: pclnOffset
   const p = ptrSize;
   const nfunc = readPtr(baseOffset + 8);
   const nfiles = readPtr(baseOffset + 8 + p);
@@ -203,8 +280,6 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   const pctabOffset = readPtr(baseOffset + 8 + 6 * p);
   const pclnOffset = readPtr(baseOffset + 8 + 7 * p);
 
-  // If textStart in pcHeader is 0 (common in PIE / Go 1.20+ with runtime relocation),
-  // fall back to .text section virtual address if available.
   if (textStart === 0) {
     const textSec = elf.sectionByName.get('.text');
     if (textSec && textSec.addr > 0) {
@@ -213,13 +288,24 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   }
 
   const funcnameBase = baseOffset + funcnameOffset;
+  const cuBase = baseOffset + cuOffset;
+  const filetabBase = baseOffset + filetabOffset;
+  const pctabBase = baseOffset + pctabOffset;
   const pclnBase = baseOffset + pclnOffset;
+  const tableEnd = Math.min(bytes.length, baseOffset + tableSize);
 
-  // In Go 1.18–1.26 (both 0xfffffff0 and 0xfffffff1), functab is at pclnOffset
-  // and each entry is two uint32s: (entryOff, funcOff), followed by a sentinel entryOff at index nfunc.
+  const canReadFileLine =
+    cuOffset > 0 &&
+    filetabOffset > 0 &&
+    pctabOffset > 0 &&
+    cuBase < tableEnd &&
+    filetabBase < tableEnd &&
+    pctabBase < tableEnd;
+
   const entryStride = 8;
   const entries: GopclntabSymbolEntry[] = [];
   const maxEntries = Math.min(nfunc, 500_000);
+  let functionsWithSourceInfo = 0;
 
   if (nfunc > maxEntries) {
     warnings.push(`nfunc sangat besar (${nfunc}); dibatasi ke ${maxEntries} entri.`);
@@ -236,7 +322,6 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     const funcDataPos = pclnBase + funcOff;
     if (funcDataPos + 8 > bytes.length) continue;
 
-    // _func begins with entryOff (uint32) and nameOff (int32)
     const _funcEntryOff = view.getUint32(funcDataPos, le);
     const nameOff = view.getInt32(funcDataPos + 4, le);
 
@@ -256,6 +341,48 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
       fullName = `sub_${entryAddr.toString(16)}`;
     }
 
+    let sourceFile = '';
+    let lineStart = 0;
+    let lineEnd = 0;
+
+    if (canReadFileLine && funcDataPos + 36 <= bytes.length) {
+      try {
+        const pcfileOff = view.getUint32(funcDataPos + 20, le);
+        const pclnFieldOff = view.getUint32(funcDataPos + 24, le);
+        const funcCuIdx = view.getUint32(funcDataPos + 32, le);
+
+        const fileIdx = decodePcTableFileIndex(bytes, pctabBase, pcfileOff, tableEnd);
+        if (fileIdx >= 0) {
+          const cutabPos = cuBase + (funcCuIdx + fileIdx) * 4;
+          if (cutabPos + 4 <= tableEnd) {
+            const fileNameOff = view.getUint32(cutabPos, le);
+            if (
+              fileNameOff !== 0xffffffff &&
+              filetabBase + fileNameOff < tableEnd
+            ) {
+              const candidate = readCString(bytes, filetabBase + fileNameOff, 256);
+              if (candidate && candidate.length > 0 && candidate.length < 256) {
+                sourceFile = candidate;
+              }
+            }
+          }
+        }
+
+        const lr = decodePcTableLineRange(bytes, pctabBase, pclnFieldOff, tableEnd);
+        lineStart = lr.lineStart;
+        lineEnd = lr.lineEnd;
+
+        if (sourceFile || lineStart > 0) {
+          functionsWithSourceInfo++;
+        }
+      } catch {
+        // Safely leave sourceFile/lineStart/lineEnd empty if pctab format differs
+        sourceFile = '';
+        lineStart = 0;
+        lineEnd = 0;
+      }
+    }
+
     const { pkgName, funcName } = splitGoSymbolName(fullName);
     entries.push({
       entryAddr,
@@ -263,6 +390,9 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
       fullName,
       pkgName,
       funcName,
+      sourceFile,
+      lineStart,
+      lineEnd,
     });
   }
 
@@ -283,6 +413,7 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
     filetabOffset,
     pctabOffset,
     pclnOffset,
+    functionsWithSourceInfo,
   };
 
   return { meta, entries, warnings };

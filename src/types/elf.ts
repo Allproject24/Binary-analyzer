@@ -105,6 +105,7 @@ export interface GopclntabMeta {
   filetabOffset: number;
   pctabOffset: number;
   pclnOffset: number;
+  functionsWithSourceInfo: number;
 }
 
 export interface UnifiedSymbol {
@@ -117,6 +118,14 @@ export interface UnifiedSymbol {
   funcName: string;
   source: SymbolSource;
   sources: SymbolSource[];
+  sourceFile: string;
+  lineStart: number;
+  lineEnd: number;
+}
+
+export interface PackageFileInfo {
+  path: string;
+  functions: number;
 }
 
 export interface PackageGroup {
@@ -126,6 +135,7 @@ export interface PackageGroup {
   totalSize: number;
   funcCount: number;
   insnCount: number;
+  files: PackageFileInfo[];
   symbols: UnifiedSymbol[];
 }
 
@@ -136,6 +146,30 @@ export interface StringXref {
   section: string;
   fromFunc: string;
   fromAddr: number;
+  fromFile?: string;
+}
+
+export interface StringXrefGroupEntry {
+  string: string;
+  addr: number;
+  section: string;
+  pkgGroup: string;
+  functions: Array<{ file: string; name: string; addr: number }>;
+  instructions: Array<{ func: string; pc: number }>;
+}
+
+export interface CallGraphRef {
+  addr: number;
+  name: string;
+  pkg: string;
+  file: string;
+}
+
+export interface CallGraphSummary {
+  nodeCount: number;
+  edgeCount: number;
+  callers: Record<number, number[]>;
+  callees: Record<number, number[]>;
 }
 
 export interface DisasmInstruction {
@@ -157,12 +191,17 @@ export interface DisasmFunctionResult {
   symbolAddress: number;
   symbolName: string;
   pkgName: string;
+  sourceFile: string;
+  lineStart: number;
+  lineEnd: number;
   endAddress: number;
   size: number;
   insnCount: number;
   engine: 'capstone' | 'fallback';
   instructions: DisasmInstruction[];
   stringsXref: StringXref[];
+  callers: CallGraphRef[];
+  callees: CallGraphRef[];
   warnings: string[];
 }
 
@@ -178,6 +217,8 @@ export interface AnalysisSummary {
   symbols: UnifiedSymbol[];
   packages: PackageGroup[];
   sourceCounts: Record<SymbolSource, number>;
+  callGraph: CallGraphSummary;
+  stringXrefGroups: StringXrefGroupEntry[];
   elapsedMs: number;
   warnings: string[];
   disasmEngine: 'capstone' | 'fallback' | 'pending';

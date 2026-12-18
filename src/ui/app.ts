@@ -706,6 +706,7 @@ export class ElfAnalyzerApp {
       if (!q) return true;
       if (s.fullName.toLowerCase().includes(q)) return true;
       if (s.pkgName.toLowerCase().includes(q)) return true;
+      if (s.sourceFile && s.sourceFile.toLowerCase().includes(q)) return true;
       if (s.address.toString(16).includes(qHex)) return true;
       const cached = file.disasmCache.get(s.address);
       if (cached && cached.stringsXref.some((sx) => sx.value.toLowerCase().includes(q))) {

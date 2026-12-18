@@ -1,4 +1,5 @@
 import type {
+  PackageFileInfo,
   PackageGroup,
   SymbolSource,
   UnifiedSymbol,
@@ -14,7 +15,6 @@ import {
 import type { GopclntabSymbolEntry } from './gopclntab';
 import { splitGoSymbolName } from './gopclntab';
 
-// Priority: gopclntab > dynsym > plt > unwind > bl-target
 const SOURCE_PRIORITY: Record<SymbolSource, number> = {
   gopclntab: 5,
   dynsym: 4,
@@ -30,6 +30,9 @@ interface RawSymbol {
   pkgName: string;
   funcName: string;
   source: SymbolSource;
+  sourceFile?: string;
+  lineStart?: number;
+  lineEnd?: number;
 }
 
 function parseElfSymTable(
@@ -59,11 +62,8 @@ function parseElfSymTable(
       const stValue = safeToNumber(view.getBigUint64(off + 8, le));
       const stSize = safeToNumber(view.getBigUint64(off + 16, le));
 
-      // Keep STT_FUNC (2) or non-zero address symbols
       if (stValue === 0) continue;
-      if (stType !== 2 && stType !== 0 && stType !== 10 /* STT_GNU_IFUNC */) {
-        continue;
-      }
+      if (stType !== 2 && stType !== 0 && stType !== 10) continue;
 
       const name = readCString(bytes, strSec.offset + stName, 512);
       if (!name) continue;
@@ -91,7 +91,6 @@ function parsePltStubs(elf: ParsedElfFile): RawSymbol[] {
     const sec = elf.sectionByName.get(pltName);
     if (!sec || sec.size < 16 || sec.addr === 0) continue;
 
-    // On AArch64, .plt header is usually 32 bytes and each stub is 16 bytes
     const startOff = pltName === '.plt' ? 32 : 0;
     const maxStubs = Math.min(Math.floor((sec.size - startOff) / 16), 8000);
     for (let i = 0; i < maxStubs; i++) {
@@ -121,16 +120,11 @@ function parseEhFrameUnwind(elf: ParsedElfFile): RawSymbol[] {
   const end = Math.min(bytes.length, sec.offset + sec.size);
   let pos = sec.offset;
   let guard = 0;
-  const maxEntries = 100_000;
 
-  while (pos + 8 <= end && guard < maxEntries) {
+  while (pos + 8 <= end && guard < 100_000) {
     guard++;
     const length = view.getUint32(pos, le);
-    if (length === 0) break;
-    if (length === 0xffffffff) {
-      // Extended 64-bit length; skip safely
-      break;
-    }
+    if (length === 0 || length === 0xffffffff) break;
     const recordStart = pos + 4;
     const nextPos = recordStart + length;
     if (nextPos > end) break;
@@ -138,7 +132,6 @@ function parseEhFrameUnwind(elf: ParsedElfFile): RawSymbol[] {
     if (recordStart + 12 <= nextPos) {
       const cieId = view.getUint32(recordStart, le);
       if (cieId !== 0) {
-        // FDE: initial_location is typically DW_EH_PE_pcrel | DW_EH_PE_sdata4 (4-byte signed PC-rel)
         const locFieldOffset = recordStart + 4;
         const locFieldVaddr = sec.addr + (locFieldOffset - sec.offset);
         const relStart = view.getInt32(locFieldOffset, le);
@@ -193,7 +186,6 @@ function scanBlTargets(
     return false;
   };
 
-  // Sample up to 4 MB of .text to keep Phase 1 ultra-fast on 50MB binaries
   const maxBytes = Math.min(textSec.size, 4 * 1024 * 1024);
   const discovered = new Set<number>();
 
@@ -202,7 +194,6 @@ function scanBlTargets(
     if (fileOff + 4 > bytes.length) break;
 
     const insn = view.getUint32(fileOff, le);
-    // BL imm26: opcode 100101 (0x94000000 - 0x97ffffff)
     if ((insn & 0xfc000000) === 0x94000000) {
       let imm26 = insn & 0x03ffffff;
       if (imm26 & 0x02000000) imm26 -= 0x04000000;
@@ -265,7 +256,12 @@ export function mergeAndGroupSymbols(
     }
     prev.sources.add(raw.source);
     if (SOURCE_PRIORITY[raw.source] > SOURCE_PRIORITY[prev.best.source]) {
-      prev.best = raw;
+      prev.best = {
+        ...raw,
+        sourceFile: raw.sourceFile || prev.best.sourceFile,
+        lineStart: raw.lineStart || prev.best.lineStart,
+        lineEnd: raw.lineEnd || prev.best.lineEnd,
+      };
     } else if (
       SOURCE_PRIORITY[raw.source] === SOURCE_PRIORITY[prev.best.source] &&
       raw.endAddress > prev.best.endAddress
@@ -274,7 +270,6 @@ export function mergeAndGroupSymbols(
     }
   };
 
-  // 1. .gopclntab (highest priority)
   for (const entry of gopclntabEntries) {
     ingest({
       address: entry.entryAddr,
@@ -283,20 +278,17 @@ export function mergeAndGroupSymbols(
       pkgName: entry.pkgName,
       funcName: entry.funcName,
       source: 'gopclntab',
+      sourceFile: entry.sourceFile,
+      lineStart: entry.lineStart,
+      lineEnd: entry.lineEnd,
     });
   }
 
-  // 2. .dynsym & .symtab (labeled as dynsym per requested taxonomy)
   for (const sym of parseElfSymTable(elf, SHT_DYNSYM, 'dynsym')) ingest(sym);
   for (const sym of parseElfSymTable(elf, SHT_SYMTAB, 'dynsym')) ingest(sym);
-
-  // 3. PLT/GOT stubs
   for (const sym of parsePltStubs(elf)) ingest(sym);
-
-  // 4. .eh_frame unwind FDEs
   for (const sym of parseEhFrameUnwind(elf)) ingest(sym);
 
-  // 5. BL call targets
   const existing = new Set<number>(byAddr.keys());
   for (const sym of scanBlTargets(elf, existing)) ingest(sym);
 
@@ -349,39 +341,59 @@ export function mergeAndGroupSymbols(
       funcName: item.best.funcName || item.best.fullName,
       source,
       sources: Array.from(item.sources),
+      sourceFile: item.best.sourceFile ?? '',
+      lineStart: item.best.lineStart ?? 0,
+      lineEnd: item.best.lineEnd ?? 0,
     };
 
     symbols.push(unified);
     symbolByAddr.set(addr, unified);
   }
 
-  // Group by package
-  const pkgMap = new Map<string, PackageGroup>();
+  // Group by package and aggregate source files per package
+  const pkgMap = new Map<string, { group: PackageGroup; fileCounts: Map<string, number> }>();
   for (const sym of symbols) {
-    let group = pkgMap.get(sym.pkgName);
-    if (!group) {
-      group = {
-        name: sym.pkgName,
-        startAddress: sym.address,
-        endAddress: sym.endAddress,
-        totalSize: 0,
-        funcCount: 0,
-        insnCount: 0,
-        symbols: [],
+    let entry = pkgMap.get(sym.pkgName);
+    if (!entry) {
+      entry = {
+        group: {
+          name: sym.pkgName,
+          startAddress: sym.address,
+          endAddress: sym.endAddress,
+          totalSize: 0,
+          funcCount: 0,
+          insnCount: 0,
+          files: [],
+          symbols: [],
+        },
+        fileCounts: new Map(),
       };
-      pkgMap.set(sym.pkgName, group);
+      pkgMap.set(sym.pkgName, entry);
     }
-    if (sym.address < group.startAddress) group.startAddress = sym.address;
-    if (sym.endAddress > group.endAddress) group.endAddress = sym.endAddress;
-    group.totalSize += sym.size;
-    group.funcCount += 1;
-    group.insnCount += sym.insnCount;
-    group.symbols.push(sym);
+    const g = entry.group;
+    if (sym.address < g.startAddress) g.startAddress = sym.address;
+    if (sym.endAddress > g.endAddress) g.endAddress = sym.endAddress;
+    g.totalSize += sym.size;
+    g.funcCount += 1;
+    g.insnCount += sym.insnCount;
+    g.symbols.push(sym);
+    if (sym.sourceFile) {
+      entry.fileCounts.set(
+        sym.sourceFile,
+        (entry.fileCounts.get(sym.sourceFile) ?? 0) + 1,
+      );
+    }
   }
 
-  const packages = Array.from(pkgMap.values()).sort(
-    (a, b) => b.funcCount - a.funcCount || a.name.localeCompare(b.name),
-  );
+  const packages = Array.from(pkgMap.values())
+    .map(({ group, fileCounts }) => {
+      const files: PackageFileInfo[] = Array.from(fileCounts.entries())
+        .map(([path, functions]) => ({ path, functions }))
+        .sort((a, b) => b.functions - a.functions || a.path.localeCompare(b.path));
+      group.files = files;
+      return group;
+    })
+    .sort((a, b) => b.funcCount - a.funcCount || a.name.localeCompare(b.name));
 
   return { symbols, packages, sourceCounts, symbolByAddr };
 }
