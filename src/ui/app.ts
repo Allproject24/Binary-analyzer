@@ -618,7 +618,7 @@ export class ElfAnalyzerApp {
               <div class="app-status">
                 <span id="net-status-dot" class="status-dot ${this.isOnline ? 'online' : 'offline'}"></span>
                 <span id="net-status-label">${this.isOnline ? 'Siap offline' : 'Offline'}</span>
-                ${file ? `<span class="active-file-dot">·</span><span class="active-file-label mono truncate">${escapeHtml(file.fileName)}</span>` : ''}
+                ${file ? `<span class="active-file-label mono truncate">${escapeHtml(file.fileName)}</span>` : ''}
               </div>
             </div>
           </div>
@@ -628,8 +628,8 @@ export class ElfAnalyzerApp {
                 ? `<button id="pwa-install-btn" class="btn btn-ghost btn-compact" type="button">Pasang</button>`
                 : ''
             }
-            <label class="btn btn-primary btn-compact file-btn" aria-label="Tambah berkas ELF">
-              <span>+ ELF</span>
+            <label class="icon-btn icon-btn-primary file-btn" aria-label="Tambah berkas ELF">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
               <input id="file-picker-top" type="file" multiple hidden />
             </label>
           </div>

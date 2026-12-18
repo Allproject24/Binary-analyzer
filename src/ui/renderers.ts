@@ -20,6 +20,12 @@ export interface SymbolizeHit {
   stringsPreview: string;
 }
 
+function mnemKind(m: string): string {
+  if (/^(bl?r?|ret|cbn?z|tbn?z|b\.[a-z]+)$/i.test(m)) return 'flow';
+  if (/^(ldr|ldp|ldur|str|stp|stur|ldar|stlr|ldxr|stxr)/i.test(m)) return 'mem';
+  return '';
+}
+
 export function renderOverview(file: ActiveFileState): string {
   const { summary } = file;
   const { header, buildInfo, gopclntab, sourceCounts } = summary;
@@ -77,6 +83,19 @@ export function renderOverview(file: ActiveFileState): string {
     <div class="view-enter">
       ${warningsHtml}
 
+      <section class="file-hero">
+        <div class="file-hero-icon mono">ELF</div>
+        <div class="file-hero-body">
+          <div class="file-hero-name mono">${escapeHtml(file.fileName)}</div>
+          <div class="chip-wrap">
+            <span class="badge badge-dyn">${escapeHtml(header.eMachineName.replace(/^EM_/, ''))}</span>
+            <span class="meta-chip">${escapeHtml(header.eiClass)}</span>
+            <span class="meta-chip">${escapeHtml(header.eTypeName)}</span>
+            <span class="meta-chip">${escapeHtml(header.eiData)}</span>
+          </div>
+        </div>
+      </section>
+
       <div class="stat-grid">
         <div class="stat-card">
           <div class="stat-label">Simbol</div>
@@ -94,9 +113,9 @@ export function renderOverview(file: ActiveFileState): string {
           <div class="stat-sub">${summary.elapsedMs} ms parse</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Target ELF</div>
-          <div class="stat-value mono stat-value-sm">${escapeHtml(header.eMachineName.replace(/^EM_/, ''))}</div>
-          <div class="stat-sub">${escapeHtml(header.eiClass)} · ${escapeHtml(header.eTypeName)}</div>
+          <div class="stat-label">Section</div>
+          <div class="stat-value">${formatNumber(summary.sections.length)}</div>
+          <div class="stat-sub">${header.ePhnum} program header</div>
         </div>
       </div>
 
@@ -455,7 +474,7 @@ export function renderDisasmSheet(
 
                 return `<div class="${rowCls}">
                   <span class="code-addr mono">${formatHex(insn.address)}</span>
-                  <span class="code-mnem mono">${escapeHtml(insn.mnemonic)}</span>
+                  <span class="code-mnem mono" data-k="${mnemKind(insn.mnemonic)}">${escapeHtml(insn.mnemonic)}</span>
                   <span class="code-ops mono">${escapeHtml(insn.opStr)}</span>
                   ${annPill}
                 </div>`;
