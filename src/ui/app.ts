@@ -8,18 +8,20 @@ import type {
   WorkerResponse,
 } from '../types/worker';
 import { generateExportZip, triggerDownloadBlob } from '../export/exporter';
-import { escapeHtml, formatBytes } from './format';
+import { escapeHtml, formatBytes, formatNumber } from './format';
 import {
-  renderDisasmSheet,
+  createSymbolRowElement,
+  getSymbolDisplayData,
+  renderDetailView,
   renderExportView,
+  renderLogView,
   renderOverview,
   renderStringsView,
-  renderSymbolizerView,
-  renderSymbolsView,
+  renderSymbolsShell,
   type SymbolizeHit,
 } from './renderers';
 
-type NavTab = 'overview' | 'symbols' | 'strings' | 'symbolize' | 'export';
+type NavTab = 'overview' | 'symbols' | 'strings' | 'log' | 'export';
 
 interface PendingWaiter {
   resolve: (msg: WorkerResponse) => void;
@@ -31,7 +33,7 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
-const PAGE_STEP = 100;
+const BATCH_SIZE = 60;
 
 export class ElfAnalyzerApp {
   private root: HTMLElement;
@@ -40,9 +42,10 @@ export class ElfAnalyzerApp {
   private files = new Map<string, ActiveFileState>();
   private activeFileId: string | null = null;
   private activeTab: NavTab = 'overview';
-  private disasmOpen = false;
-  private disasmHint: UnifiedSymbol | null = null;
-  private renderLimit = PAGE_STEP;
+  private detailOpen = false;
+  private detailHint: UnifiedSymbol | null = null;
+  private loadedItems: Array<UnifiedSymbol | CrossFileSearchResult> = [];
+  private renderedCount = 0;
   private progressText = '';
   private progressPct = 0;
   private isBusy = false;
@@ -57,6 +60,7 @@ export class ElfAnalyzerApp {
   private isOnline = navigator.onLine;
   private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
   private loadMoreObserver: IntersectionObserver | null = null;
+  private searchTimer: number | undefined;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -91,8 +95,9 @@ export class ElfAnalyzerApp {
       this.render();
     });
 
-    this.render();
+    this.bindDelegatedEvents();
     this.bindGlobalDrop();
+    this.render();
   }
 
   private nextReqId(): string {
@@ -103,11 +108,11 @@ export class ElfAnalyzerApp {
   private updateStatusDot(): void {
     const dot = document.getElementById('net-status-dot');
     const lbl = document.getElementById('net-status-label');
-    if (dot) {
-      dot.className = this.isOnline ? 'status-dot online' : 'status-dot offline';
-    }
+    if (dot) dot.className = this.isOnline ? 'status-dot online' : 'status-dot offline';
     if (lbl) {
-      lbl.textContent = this.isOnline ? 'Offline-ready' : 'Offline';
+      const file = this.getActiveFile();
+      const base = this.isOnline ? 'Offline siap' : 'Offline';
+      lbl.textContent = file ? `${base} · ${file.fileName}` : base;
     }
   }
 
@@ -118,40 +123,289 @@ export class ElfAnalyzerApp {
     }
   }
 
-  private setupInfiniteScroll(scrollRoot: HTMLElement | null): void {
+  private appendSymbolBatch(): void {
+    const listEl = document.getElementById('symbols-list');
+    const file = this.getActiveFile();
+    if (!listEl || !file) return;
+
+    const total = this.loadedItems.length;
+    if (total === 0) {
+      listEl.innerHTML = `<div class="center-state">Tidak ada simbol yang cocok dengan filter.</div>`;
+      this.updateSymbolsFooter(0, 0);
+      return;
+    }
+
+    const start = this.renderedCount;
+    const end = Math.min(total, start + BATCH_SIZE);
+    if (start >= end) return;
+
+    const frag = document.createDocumentFragment();
+    for (let i = start; i < end; i++) {
+      const { sym, fileId, fileName } = getSymbolDisplayData(this.loadedItems[i]);
+      const isSelected = file.selectedSymbol?.address === sym.address && !fileId;
+      frag.appendChild(createSymbolRowElement(sym, isSelected, fileId, fileName));
+    }
+    listEl.appendChild(frag);
+    this.renderedCount = end;
+    this.updateSymbolsFooter(this.renderedCount, total);
+  }
+
+  private updateSymbolsFooter(shown: number, total: number): void {
+    const txt = document.getElementById('symbols-footer-text');
+    if (txt) {
+      txt.textContent = `Menampilkan ${formatNumber(shown)} dari ${formatNumber(total)} simbol`;
+    }
+    const btn = document.getElementById('load-more-btn');
+    if (btn) {
+      if (shown >= total) {
+        btn.remove();
+      } else {
+        const rem = total - shown;
+        btn.textContent = `Muat lebih banyak (+${Math.min(BATCH_SIZE, rem)})`;
+      }
+    }
+  }
+
+  private setupInfiniteScroll(): void {
     this.disconnectObserver();
     if (this.activeTab !== 'symbols') return;
-    const sentinel = document.getElementById('load-more-sentinel');
-    if (!sentinel || !scrollRoot) return;
+    const scrollRoot = document.getElementById('main-scroll');
+    const sentinel = document.getElementById('symbols-footer');
+    if (!scrollRoot || !sentinel || this.renderedCount >= this.loadedItems.length) return;
 
     this.loadMoreObserver = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          this.loadMoreItems(scrollRoot);
+        if (entries.some((e) => e.isIntersecting) && this.renderedCount < this.loadedItems.length) {
+          this.appendSymbolBatch();
+          if (this.renderedCount >= this.loadedItems.length) {
+            this.disconnectObserver();
+          }
         }
       },
-      {
-        root: scrollRoot,
-        rootMargin: '200px',
-        threshold: 0.01,
-      },
+      { root: scrollRoot, rootMargin: '160px', threshold: 0.01 },
     );
     this.loadMoreObserver.observe(sentinel);
   }
 
-  private loadMoreItems(scrollRoot?: HTMLElement | null): void {
-    const file = this.getActiveFile();
-    if (!file) return;
-    const total = file.filter.crossFile && file.filter.query.trim()
-      ? this.getCrossFileResults(file.filter.query).length
-      : this.getFilteredSymbols(file).length;
-    if (this.renderLimit >= total) return;
+  private bindDelegatedEvents(): void {
+    this.root.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
 
-    const prevScroll = scrollRoot?.scrollTop ?? document.getElementById('app-main')?.scrollTop ?? 0;
-    this.renderLimit += PAGE_STEP;
-    this.render();
-    const nextMain = document.getElementById('app-main');
-    if (nextMain) nextMain.scrollTop = prevScroll;
+      // Close chip button takes precedence over tab select
+      const closeBtn = target.closest<HTMLElement>('[data-action="close-file"]');
+      if (closeBtn) {
+        e.stopPropagation();
+        const fid = closeBtn.dataset.fileId;
+        if (fid) this.closeFile(fid);
+        return;
+      }
+
+      const actionEl = target.closest<HTMLElement>('[data-action]');
+      if (!actionEl) return;
+
+      const action = actionEl.dataset.action;
+      const file = this.getActiveFile();
+
+      switch (action) {
+        case 'select-file': {
+          const fid = actionEl.dataset.fileId;
+          if (fid && this.files.has(fid)) {
+            this.activeFileId = fid;
+            this.detailOpen = false;
+            this.render();
+          }
+          break;
+        }
+        case 'nav-tab': {
+          const tab = actionEl.dataset.tab as NavTab | undefined;
+          if (tab) {
+            this.activeTab = tab;
+            this.detailOpen = false;
+            this.render();
+            const scroller = document.getElementById('main-scroll');
+            if (scroller) scroller.scrollTop = 0;
+          }
+          break;
+        }
+        case 'dismiss-error': {
+          this.errorBanner = null;
+          this.render();
+          break;
+        }
+        case 'install-pwa': {
+          if (this.deferredInstallPrompt) {
+            void this.deferredInstallPrompt.prompt().then(() => {
+              this.deferredInstallPrompt = null;
+              this.render();
+            });
+          }
+          break;
+        }
+        case 'filter-jump': {
+          if (!file) return;
+          file.filter.source = actionEl.dataset.source ?? '';
+          this.activeTab = 'symbols';
+          this.render();
+          const scroller = document.getElementById('main-scroll');
+          if (scroller) scroller.scrollTop = 0;
+          break;
+        }
+        case 'chip-source': {
+          if (!file) return;
+          file.filter.source = actionEl.dataset.source ?? '';
+          this.render();
+          const scroller = document.getElementById('main-scroll');
+          if (scroller) scroller.scrollTop = 0;
+          break;
+        }
+        case 'chip-pkg': {
+          if (!file) return;
+          const pkg = actionEl.dataset.pkg ?? '';
+          file.filter.pkg = pkg;
+          file.selectedPkg = pkg || null;
+          this.render();
+          const scroller = document.getElementById('main-scroll');
+          if (scroller) scroller.scrollTop = 0;
+          break;
+        }
+        case 'toggle-cross': {
+          if (!file) return;
+          file.filter.crossFile = !file.filter.crossFile;
+          this.render();
+          break;
+        }
+        case 'clear-search': {
+          if (!file) return;
+          file.filter.query = '';
+          this.render();
+          break;
+        }
+        case 'reset-filters': {
+          if (!file) return;
+          file.filter.query = '';
+          file.filter.pkg = '';
+          file.filter.source = '';
+          file.selectedPkg = null;
+          this.render();
+          break;
+        }
+        case 'load-more': {
+          this.appendSymbolBatch();
+          if (this.renderedCount >= this.loadedItems.length) {
+            this.disconnectObserver();
+          }
+          break;
+        }
+        case 'open-disasm': {
+          const addr = Number(actionEl.dataset.addr);
+          if (Number.isFinite(addr)) void this.openFunctionDetail(addr);
+          break;
+        }
+        case 'jump-file': {
+          const fid = actionEl.dataset.fileId;
+          const addr = Number(actionEl.dataset.addr);
+          if (fid && this.files.has(fid) && Number.isFinite(addr)) {
+            this.activeFileId = fid;
+            void this.openFunctionDetail(addr);
+          }
+          break;
+        }
+        case 'close-detail': {
+          this.detailOpen = false;
+          this.render();
+          break;
+        }
+        case 'search-strings': {
+          const input = document.getElementById('strings-search-input') as HTMLInputElement | null;
+          void this.runStringSearch(input?.value ?? '');
+          break;
+        }
+        case 'run-symbolize': {
+          const ta = document.getElementById('symbolize-input') as HTMLTextAreaElement | null;
+          this.runSymbolize(ta?.value ?? '');
+          break;
+        }
+        case 'clear-symbolize': {
+          this.symbolizeInput = '';
+          this.symbolizeHits = [];
+          this.symbolizeSearched = false;
+          this.render();
+          break;
+        }
+        case 'export-zip': {
+          void this.handleExportZip();
+          break;
+        }
+      }
+    });
+
+    this.root.addEventListener('change', (e) => {
+      const target = e.target as HTMLElement;
+      if (target instanceof HTMLInputElement && target.type === 'file') {
+        if (target.files?.length) {
+          void this.handleFiles(Array.from(target.files));
+          target.value = '';
+        }
+      }
+    });
+
+    this.root.addEventListener('input', (e) => {
+      const target = e.target as HTMLElement;
+      const file = this.getActiveFile();
+      if (target.id === 'search-input' && target instanceof HTMLInputElement && file) {
+        file.filter.query = target.value;
+        window.clearTimeout(this.searchTimer);
+        this.searchTimer = window.setTimeout(() => {
+          this.refreshSymbolsListOnly();
+        }, 120);
+      }
+    });
+
+    this.root.addEventListener('keydown', (e) => {
+      const target = e.target as HTMLElement;
+      if (e.key === 'Enter' && target.id === 'strings-search-input' && target instanceof HTMLInputElement) {
+        void this.runStringSearch(target.value);
+      }
+    });
+  }
+
+  private refreshSymbolsListOnly(): void {
+    const file = this.getActiveFile();
+    if (!file || this.activeTab !== 'symbols') return;
+    const listEl = document.getElementById('symbols-list');
+    if (!listEl) {
+      this.render();
+      return;
+    }
+
+    this.loadedItems =
+      file.filter.crossFile && file.filter.query.trim()
+        ? this.getCrossFileResults(file.filter.query)
+        : this.getFilteredSymbols(file);
+    this.renderedCount = 0;
+    listEl.innerHTML = '';
+
+    const status = this.root.querySelector('.list-status');
+    if (status) {
+      const showCross = file.filter.crossFile && file.filter.query.trim().length > 0;
+      status.innerHTML = `<span><strong>${formatNumber(this.loadedItems.length)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>${
+        file.filter.pkg || file.filter.source || file.filter.query
+          ? `<button type="button" class="btn-link" data-action="reset-filters">Reset</button>`
+          : `<span>Tap untuk detail</span>`
+      }`;
+    }
+
+    const footer = document.getElementById('symbols-footer');
+    if (footer) {
+      footer.innerHTML = `<div id="symbols-footer-text" class="list-footer-text">Menampilkan 0 dari ${formatNumber(this.loadedItems.length)} simbol</div>${
+        this.loadedItems.length > BATCH_SIZE
+          ? `<button type="button" id="load-more-btn" class="btn btn-secondary btn-block" data-action="load-more">Muat lebih banyak (+60)</button>`
+          : ''
+      }`;
+    }
+
+    this.appendSymbolBatch();
+    this.setupInfiniteScroll();
   }
 
   private sendWorker(req: WorkerRequest, transfer?: Transferable[]): Promise<WorkerResponse> {
@@ -185,8 +439,7 @@ export class ElfAnalyzerApp {
   }
 
   private updateProgressDom(): void {
-    const bars = document.querySelectorAll<HTMLElement>('.progress-fill');
-    bars.forEach((b) => {
+    document.querySelectorAll<HTMLElement>('.progress-fill').forEach((b) => {
       b.style.width = `${this.progressPct}%`;
     });
     const txt = document.getElementById('progress-text');
@@ -225,11 +478,10 @@ export class ElfAnalyzerApp {
       try {
         const buffer = await file.arrayBuffer();
         const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const requestId = this.nextReqId();
         const res = await this.sendWorker(
           {
             type: 'ANALYZE_FILE',
-            requestId,
+            requestId: this.nextReqId(),
             fileId,
             fileName: file.name,
             buffer,
@@ -247,17 +499,11 @@ export class ElfAnalyzerApp {
             lastDisasm: null,
             disasmCache: new Map(),
             stringHits: [],
-            filter: {
-              query: '',
-              pkg: '',
-              source: '',
-              crossFile: false,
-            },
+            filter: { query: '', pkg: '', source: '', crossFile: false },
           });
           this.activeFileId = fileId;
           this.activeTab = 'overview';
-          this.disasmOpen = false;
-          this.renderLimit = PAGE_STEP;
+          this.detailOpen = false;
         }
       } catch (err) {
         this.errorBanner = `Gagal menganalisis "${file.name}": ${err instanceof Error ? err.message : String(err)}`;
@@ -279,8 +525,7 @@ export class ElfAnalyzerApp {
     if (this.activeFileId === fileId) {
       const next = this.files.keys().next().value as string | undefined;
       this.activeFileId = next ?? null;
-      this.disasmOpen = false;
-      this.renderLimit = PAGE_STEP;
+      this.detailOpen = false;
     }
     this.render();
   }
@@ -290,14 +535,14 @@ export class ElfAnalyzerApp {
     return this.files.get(this.activeFileId) ?? null;
   }
 
-  private async openFunctionDisasm(addr: number): Promise<void> {
+  private async openFunctionDetail(addr: number): Promise<void> {
     const file = this.getActiveFile();
     if (!file) return;
 
     const sym = file.summary.symbols.find((s) => s.address === addr) ?? null;
     if (sym) file.selectedSymbol = sym;
-    this.disasmHint = sym;
-    this.disasmOpen = true;
+    this.detailHint = sym;
+    this.detailOpen = true;
 
     const cached = file.disasmCache.get(addr);
     if (cached) {
@@ -324,7 +569,7 @@ export class ElfAnalyzerApp {
       }
     } catch (err) {
       this.errorBanner = err instanceof Error ? err.message : String(err);
-      this.disasmOpen = false;
+      this.detailOpen = false;
     } finally {
       this.isDisasmLoading = false;
       this.render();
@@ -390,30 +635,10 @@ export class ElfAnalyzerApp {
         if (addr < s.address) hi = mid - 1;
         else lo = mid + 1;
       }
-
-      if (!match) {
-        return {
-          address: addr,
-          symbol: null,
-          offset: 0,
-          stringsPreview: '',
-        };
-      }
-
-      const cachedDis = file.disasmCache.get(match.address);
-      const stringsPreview =
-        cachedDis && cachedDis.stringsXref.length > 0
-          ? cachedDis.stringsXref
-              .slice(0, 2)
-              .map((x) => `"${x.value.slice(0, 32)}"`)
-              .join(', ')
-          : '';
-
       return {
         address: addr,
         symbol: match,
-        offset: addr - match.address,
-        stringsPreview,
+        offset: match ? addr - match.address : 0,
       };
     });
 
@@ -457,11 +682,7 @@ export class ElfAnalyzerApp {
         this.progressText = 'Mengompresi ZIP…';
         this.updateProgressDom();
 
-        const blob = await generateExportZip(
-          file.summary,
-          res.results,
-          res.allStringsXref,
-        );
+        const blob = await generateExportZip(file.summary, res.results, res.allStringsXref);
         const safeBase = file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
         triggerDownloadBlob(blob, `${safeBase}_analysis.zip`);
       }
@@ -541,7 +762,7 @@ export class ElfAnalyzerApp {
         icon: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
       },
       {
-        id: 'symbolize',
+        id: 'log',
         label: 'Log',
         icon: '<path d="M4 7h10M4 12h16M4 17h12"/><circle cx="18" cy="7" r="2"/>',
       },
@@ -556,7 +777,7 @@ export class ElfAnalyzerApp {
       <nav class="bottom-nav" aria-label="Navigasi utama">
         ${items
           .map(
-            (item) => `<button class="nav-item ${this.activeTab === item.id ? 'active' : ''}" data-tab="${item.id}" type="button">
+            (item) => `<button type="button" class="nav-item${this.activeTab === item.id ? ' active' : ''}" data-action="nav-tab" data-tab="${item.id}">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${item.icon}</svg>
               <span>${item.label}</span>
             </button>`,
@@ -569,11 +790,12 @@ export class ElfAnalyzerApp {
   private render(): void {
     this.disconnectObserver();
     const file = this.getActiveFile();
+
     const tabsHtml = Array.from(this.files.values())
       .map(
-        (f) => `<div class="file-chip ${f.fileId === this.activeFileId ? 'active' : ''}" data-file-tab="${escapeHtml(f.fileId)}">
+        (f) => `<div class="file-chip${f.fileId === this.activeFileId ? ' active' : ''}" data-action="select-file" data-file-id="${escapeHtml(f.fileId)}">
           <span class="file-chip-name mono">${escapeHtml(f.fileName)}</span>
-          <button class="file-chip-close" data-close-file="${escapeHtml(f.fileId)}" aria-label="Tutup ${escapeHtml(f.fileName)}">×</button>
+          <button type="button" class="file-chip-close" data-action="close-file" data-file-id="${escapeHtml(f.fileId)}" aria-label="Tutup ${escapeHtml(f.fileName)}">×</button>
         </div>`,
       )
       .join('');
@@ -589,7 +811,7 @@ export class ElfAnalyzerApp {
     const errorHtml = this.errorBanner
       ? `<div class="alert alert-error">
           <span>${escapeHtml(this.errorBanner)}</span>
-          <button class="btn-text" id="dismiss-err" type="button">Tutup</button>
+          <button type="button" class="btn-link" data-action="dismiss-error">Tutup</button>
         </div>`
       : '';
 
@@ -600,85 +822,64 @@ export class ElfAnalyzerApp {
           <div class="hero-icon mono">ELF64</div>
           <h1>ELF ARM64 Analyzer</h1>
           <p class="muted small">Analisis biner Go <code>arm64-v8a</code> (10–50 MB) langsung di browser. 100% lokal, tanpa upload.</p>
-          <label class="btn btn-primary file-btn">
+          <label class="btn btn-primary btn-h44 file-btn">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
             Pilih Berkas ELF
-            <input id="file-picker" type="file" multiple hidden />
+            <input type="file" multiple hidden />
           </label>
           <div class="hero-meta">
-            <span class="meta-chip">Offline PWA</span>
-            <span class="meta-chip">Multi-file</span>
-            <span class="meta-chip">Go 1.18–1.26</span>
+            <span class="meta-pill">Offline PWA</span>
+            <span class="meta-pill">Multi-file</span>
+            <span class="meta-pill">Go 1.18–1.26</span>
           </div>
         </div>
       `;
-    } else {
-      const filteredSymbols = this.activeTab === 'symbols' ? this.getFilteredSymbols(file) : [];
-      const crossResults =
-        this.activeTab === 'symbols' && file.filter.crossFile
+    } else if (this.activeTab === 'overview') {
+      bodyHtml = renderOverview(file);
+    } else if (this.activeTab === 'symbols') {
+      this.loadedItems =
+        file.filter.crossFile && file.filter.query.trim()
           ? this.getCrossFileResults(file.filter.query)
-          : [];
-
-      if (this.activeTab === 'overview') {
-        bodyHtml = renderOverview(file);
-      } else if (this.activeTab === 'symbols') {
-        bodyHtml = renderSymbolsView(
-          file,
-          filteredSymbols,
-          crossResults,
-          this.renderLimit,
-          this.files.size,
-        );
-      } else if (this.activeTab === 'strings') {
-        bodyHtml = renderStringsView(
-          file.stringHits,
-          this.stringsQuery,
-          this.isStringsLoading,
-        );
-      } else if (this.activeTab === 'symbolize') {
-        bodyHtml = renderSymbolizerView(
-          this.symbolizeInput,
-          this.symbolizeHits,
-          this.symbolizeSearched,
-        );
-      } else if (this.activeTab === 'export') {
-        bodyHtml = renderExportView(
-          file,
-          this.isBusy,
-          this.progressText,
-          this.progressPct,
-        );
-      }
+          : this.getFilteredSymbols(file);
+      this.renderedCount = 0;
+      bodyHtml = renderSymbolsShell(file, this.loadedItems.length, 0, this.files.size);
+    } else if (this.activeTab === 'strings') {
+      bodyHtml = renderStringsView(file.stringHits, this.stringsQuery, this.isStringsLoading);
+    } else if (this.activeTab === 'log') {
+      bodyHtml = renderLogView(this.symbolizeInput, this.symbolizeHits, this.symbolizeSearched);
+    } else if (this.activeTab === 'export') {
+      bodyHtml = renderExportView(file, this.isBusy, this.progressText, this.progressPct);
     }
 
-    const sheetHtml =
-      file && this.disasmOpen
-        ? renderDisasmSheet(file.lastDisasm, this.isDisasmLoading, this.disasmHint)
+    const detailHtml =
+      file && this.detailOpen
+        ? renderDetailView(file.lastDisasm, this.isDisasmLoading, this.detailHint)
         : '';
+
+    const statusText = `${this.isOnline ? 'Offline siap' : 'Offline'}${file ? ` · ${file.fileName}` : ''}`;
 
     this.root.innerHTML = `
       <div class="app-shell">
-        <header class="app-topbar">
+        <header class="topbar">
           <div class="topbar-left">
             <div class="app-badge mono">ELF</div>
             <div class="topbar-titles">
               <div class="app-title">ARM64 Analyzer</div>
-              <div class="app-status">
+              <div class="app-subtitle truncate">
                 <span id="net-status-dot" class="status-dot ${this.isOnline ? 'online' : 'offline'}"></span>
-                <span id="net-status-label">${this.isOnline ? 'Offline-ready' : 'Offline'}</span>
-                ${file ? `<span class="active-file-dot">·</span><span class="active-file-label mono truncate">${escapeHtml(file.fileName)}</span>` : ''}
+                <span id="net-status-label">${escapeHtml(statusText)}</span>
               </div>
             </div>
           </div>
           <div class="topbar-right">
             ${
               this.deferredInstallPrompt
-                ? `<button id="pwa-install-btn" class="btn btn-ghost btn-xs" type="button">Pasang</button>`
+                ? `<button type="button" class="btn btn-ghost btn-topbar" data-action="install-pwa">Pasang</button>`
                 : ''
             }
-            <label class="btn btn-primary btn-xs file-btn" aria-label="Tambah berkas ELF">
-              <span>+ ELF</span>
-              <input id="file-picker-top" type="file" multiple hidden />
+            <label class="btn btn-primary btn-topbar file-btn" aria-label="Tambah berkas ELF">
+              + ELF
+              <input type="file" multiple hidden />
             </label>
           </div>
         </header>
@@ -687,201 +888,18 @@ export class ElfAnalyzerApp {
         ${progressHtml}
         ${errorHtml}
 
-        <main id="app-main" class="app-main">
+        <main id="main-scroll" class="main-scroll">
           <div class="main-inner">${bodyHtml}</div>
         </main>
 
         ${file ? this.renderBottomNav() : ''}
-        ${sheetHtml}
+        ${detailHtml}
       </div>
     `;
 
-    this.bindEvents();
-    this.setupInfiniteScroll(document.getElementById('app-main'));
-  }
-
-  private bindEvents(): void {
-    const pickers = [
-      document.getElementById('file-picker'),
-      document.getElementById('file-picker-top'),
-    ];
-    for (const p of pickers) {
-      if (p instanceof HTMLInputElement) {
-        p.addEventListener('change', () => {
-          if (p.files?.length) {
-            void this.handleFiles(Array.from(p.files));
-            p.value = '';
-          }
-        });
-      }
+    if (file && this.activeTab === 'symbols') {
+      this.appendSymbolBatch();
+      this.setupInfiniteScroll();
     }
-
-    document.getElementById('pwa-install-btn')?.addEventListener('click', async () => {
-      if (!this.deferredInstallPrompt) return;
-      await this.deferredInstallPrompt.prompt();
-      this.deferredInstallPrompt = null;
-      this.render();
-    });
-
-    document.getElementById('dismiss-err')?.addEventListener('click', () => {
-      this.errorBanner = null;
-      this.render();
-    });
-
-    document.getElementById('disasm-back-btn')?.addEventListener('click', () => {
-      this.disasmOpen = false;
-      this.render();
-    });
-
-    document.getElementById('export-zip-btn')?.addEventListener('click', () => {
-      void this.handleExportZip();
-    });
-
-    this.root.querySelectorAll('[data-file-tab]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('[data-close-file]')) return;
-        const fid = (el as HTMLElement).dataset.fileTab;
-        if (fid && this.files.has(fid)) {
-          this.activeFileId = fid;
-          this.disasmOpen = false;
-          this.renderLimit = PAGE_STEP;
-          this.render();
-        }
-      });
-    });
-
-    this.root.querySelectorAll('[data-close-file]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const fid = (el as HTMLElement).dataset.closeFile;
-        if (fid) this.closeFile(fid);
-      });
-    });
-
-    this.root.querySelectorAll('[data-tab]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const tab = (el as HTMLElement).dataset.tab as NavTab | undefined;
-        if (tab) {
-          this.activeTab = tab;
-          this.disasmOpen = false;
-          this.render();
-          const mainEl = document.getElementById('app-main');
-          if (mainEl) mainEl.scrollTop = 0;
-        }
-      });
-    });
-
-    const file = this.getActiveFile();
-    if (!file) return;
-
-    this.root.querySelectorAll('[data-filter-jump]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const src = (el as HTMLElement).dataset.filterJump ?? '';
-        file.filter.source = src;
-        this.activeTab = 'symbols';
-        this.renderLimit = PAGE_STEP;
-        this.render();
-        const mainEl = document.getElementById('app-main');
-        if (mainEl) mainEl.scrollTop = 0;
-      });
-    });
-
-    this.root.querySelectorAll('[data-chip-source]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const src = (el as HTMLElement).dataset.chipSource ?? '';
-        file.filter.source = src;
-        this.renderLimit = PAGE_STEP;
-        this.render();
-        const mainEl = document.getElementById('app-main');
-        if (mainEl) mainEl.scrollTop = 0;
-      });
-    });
-
-    this.root.querySelectorAll('[data-chip-pkg]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const pkg = (el as HTMLElement).dataset.chipPkg ?? '';
-        file.filter.pkg = pkg;
-        file.selectedPkg = pkg || null;
-        this.renderLimit = PAGE_STEP;
-        this.render();
-        const mainEl = document.getElementById('app-main');
-        if (mainEl) mainEl.scrollTop = 0;
-      });
-    });
-
-    document.getElementById('toggle-cross-btn')?.addEventListener('click', () => {
-      file.filter.crossFile = !file.filter.crossFile;
-      this.renderLimit = PAGE_STEP;
-      this.render();
-    });
-
-    document.getElementById('reset-filters-btn')?.addEventListener('click', () => {
-      file.filter.query = '';
-      file.filter.pkg = '';
-      file.filter.source = '';
-      file.selectedPkg = null;
-      this.renderLimit = PAGE_STEP;
-      this.render();
-    });
-
-    document.getElementById('clear-search-btn')?.addEventListener('click', () => {
-      file.filter.query = '';
-      this.renderLimit = PAGE_STEP;
-      this.render();
-    });
-
-    document.getElementById('load-more-btn')?.addEventListener('click', () => {
-      this.loadMoreItems();
-    });
-
-    const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
-    if (searchInput) {
-      let timer: number | undefined;
-      searchInput.addEventListener('input', () => {
-        file.filter.query = searchInput.value;
-        this.renderLimit = PAGE_STEP;
-        window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          this.render();
-          const refreshed = document.getElementById('search-input') as HTMLInputElement | null;
-          if (refreshed) {
-            refreshed.focus();
-            const len = refreshed.value.length;
-            refreshed.setSelectionRange(len, len);
-          }
-        }, 120);
-      });
-    }
-
-    this.root.querySelectorAll('[data-open-addr]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const raw = (el as HTMLElement).dataset.openAddr;
-        if (raw) void this.openFunctionDisasm(Number(raw));
-      });
-    });
-
-    this.root.querySelectorAll('[data-jump-file]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const fid = (el as HTMLElement).dataset.jumpFile;
-        const addr = Number((el as HTMLElement).dataset.jumpAddr);
-        if (fid && this.files.has(fid)) {
-          this.activeFileId = fid;
-          void this.openFunctionDisasm(addr);
-        }
-      });
-    });
-
-    const strInput = document.getElementById('strings-search-input') as HTMLInputElement | null;
-    document.getElementById('strings-search-btn')?.addEventListener('click', () => {
-      void this.runStringSearch(strInput?.value ?? '');
-    });
-    strInput?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') void this.runStringSearch(strInput.value);
-    });
-
-    const symInput = document.getElementById('symbolize-input') as HTMLTextAreaElement | null;
-    document.getElementById('symbolize-btn')?.addEventListener('click', () => {
-      this.runSymbolize(symInput?.value ?? '');
-    });
   }
 }
