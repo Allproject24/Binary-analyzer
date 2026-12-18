@@ -31,7 +31,7 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
-const PAGE_STEP = 80;
+const PAGE_STEP = 100;
 
 export class ElfAnalyzerApp {
   private root: HTMLElement;
@@ -56,6 +56,7 @@ export class ElfAnalyzerApp {
   private reqCounter = 0;
   private isOnline = navigator.onLine;
   private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+  private loadMoreObserver: IntersectionObserver | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -106,8 +107,51 @@ export class ElfAnalyzerApp {
       dot.className = this.isOnline ? 'status-dot online' : 'status-dot offline';
     }
     if (lbl) {
-      lbl.textContent = this.isOnline ? 'Siap offline' : 'Offline';
+      lbl.textContent = this.isOnline ? 'Offline-ready' : 'Offline';
     }
+  }
+
+  private disconnectObserver(): void {
+    if (this.loadMoreObserver) {
+      this.loadMoreObserver.disconnect();
+      this.loadMoreObserver = null;
+    }
+  }
+
+  private setupInfiniteScroll(scrollRoot: HTMLElement | null): void {
+    this.disconnectObserver();
+    if (this.activeTab !== 'symbols') return;
+    const sentinel = document.getElementById('load-more-sentinel');
+    if (!sentinel || !scrollRoot) return;
+
+    this.loadMoreObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          this.loadMoreItems(scrollRoot);
+        }
+      },
+      {
+        root: scrollRoot,
+        rootMargin: '200px',
+        threshold: 0.01,
+      },
+    );
+    this.loadMoreObserver.observe(sentinel);
+  }
+
+  private loadMoreItems(scrollRoot?: HTMLElement | null): void {
+    const file = this.getActiveFile();
+    if (!file) return;
+    const total = file.filter.crossFile && file.filter.query.trim()
+      ? this.getCrossFileResults(file.filter.query).length
+      : this.getFilteredSymbols(file).length;
+    if (this.renderLimit >= total) return;
+
+    const prevScroll = scrollRoot?.scrollTop ?? document.getElementById('app-main')?.scrollTop ?? 0;
+    this.renderLimit += PAGE_STEP;
+    this.render();
+    const nextMain = document.getElementById('app-main');
+    if (nextMain) nextMain.scrollTop = prevScroll;
   }
 
   private sendWorker(req: WorkerRequest, transfer?: Transferable[]): Promise<WorkerResponse> {
@@ -236,6 +280,7 @@ export class ElfAnalyzerApp {
       const next = this.files.keys().next().value as string | undefined;
       this.activeFileId = next ?? null;
       this.disasmOpen = false;
+      this.renderLimit = PAGE_STEP;
     }
     this.render();
   }
@@ -362,7 +407,7 @@ export class ElfAnalyzerApp {
               .slice(0, 2)
               .map((x) => `"${x.value.slice(0, 32)}"`)
               .join(', ')
-          : 'String belum di-cache';
+          : '';
 
       return {
         address: addr,
@@ -409,7 +454,7 @@ export class ElfAnalyzerApp {
 
       if (res.type === 'DISASM_BATCH_DONE') {
         this.progressPct = 95;
-        this.progressText = 'Mengompresi paket ZIP…';
+        this.progressText = 'Mengompresi ZIP…';
         this.updateProgressDom();
 
         const blob = await generateExportZip(
@@ -432,6 +477,7 @@ export class ElfAnalyzerApp {
     const q = file.filter.query.trim().toLowerCase();
     const pkgFilter = file.filter.pkg;
     const srcFilter = file.filter.source;
+    const qHex = q.replace(/^0x/, '');
 
     return file.summary.symbols.filter((s) => {
       if (pkgFilter && s.pkgName !== pkgFilter) return false;
@@ -439,8 +485,7 @@ export class ElfAnalyzerApp {
       if (!q) return true;
       if (s.fullName.toLowerCase().includes(q)) return true;
       if (s.pkgName.toLowerCase().includes(q)) return true;
-      const hex = `0x${s.address.toString(16)}`;
-      if (hex.includes(q.replace(/^0x/, ''))) return true;
+      if (s.address.toString(16).includes(qHex)) return true;
       const cached = file.disasmCache.get(s.address);
       if (cached && cached.stringsXref.some((sx) => sx.value.toLowerCase().includes(q))) {
         return true;
@@ -452,13 +497,14 @@ export class ElfAnalyzerApp {
   private getCrossFileResults(query: string): CrossFileSearchResult[] {
     const q = query.trim().toLowerCase();
     if (!q) return [];
+    const qHex = q.replace(/^0x/, '');
     const results: CrossFileSearchResult[] = [];
     for (const file of this.files.values()) {
       for (const s of file.summary.symbols) {
         if (
           s.fullName.toLowerCase().includes(q) ||
           s.pkgName.toLowerCase().includes(q) ||
-          `0x${s.address.toString(16)}`.includes(q.replace(/^0x/, ''))
+          s.address.toString(16).includes(qHex)
         ) {
           results.push({
             fileId: file.fileId,
@@ -466,11 +512,11 @@ export class ElfAnalyzerApp {
             symbol: s,
             matchType: s.pkgName.toLowerCase().includes(q)
               ? 'pkg'
-              : s.address.toString(16).includes(q.replace(/^0x/, ''))
+              : s.address.toString(16).includes(qHex)
                 ? 'address'
                 : 'name',
           });
-          if (results.length >= 300) return results;
+          if (results.length >= 500) return results;
         }
       }
     }
@@ -511,7 +557,7 @@ export class ElfAnalyzerApp {
         ${items
           .map(
             (item) => `<button class="nav-item ${this.activeTab === item.id ? 'active' : ''}" data-tab="${item.id}" type="button">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${item.icon}</svg>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${item.icon}</svg>
               <span>${item.label}</span>
             </button>`,
           )
@@ -521,6 +567,7 @@ export class ElfAnalyzerApp {
   }
 
   private render(): void {
+    this.disconnectObserver();
     const file = this.getActiveFile();
     const tabsHtml = Array.from(this.files.values())
       .map(
@@ -552,9 +599,9 @@ export class ElfAnalyzerApp {
         <div class="empty-hero">
           <div class="hero-icon mono">ELF64</div>
           <h1>ELF ARM64 Analyzer</h1>
-          <p class="muted">Analisis biner Go <code>arm64-v8a</code> (10–50 MB), simbolisasi stack trace, dan dokumentasi disassembly langsung di browser. 100% lokal, tanpa upload.</p>
-          <label class="btn btn-primary btn-lg file-btn">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          <p class="muted small">Analisis biner Go <code>arm64-v8a</code> (10–50 MB) langsung di browser. 100% lokal, tanpa upload.</p>
+          <label class="btn btn-primary file-btn">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
             Pilih Berkas ELF
             <input id="file-picker" type="file" multiple hidden />
           </label>
@@ -566,10 +613,11 @@ export class ElfAnalyzerApp {
         </div>
       `;
     } else {
-      const filteredSymbols = this.getFilteredSymbols(file);
-      const crossResults = file.filter.crossFile
-        ? this.getCrossFileResults(file.filter.query)
-        : [];
+      const filteredSymbols = this.activeTab === 'symbols' ? this.getFilteredSymbols(file) : [];
+      const crossResults =
+        this.activeTab === 'symbols' && file.filter.crossFile
+          ? this.getCrossFileResults(file.filter.query)
+          : [];
 
       if (this.activeTab === 'overview') {
         bodyHtml = renderOverview(file);
@@ -609,7 +657,7 @@ export class ElfAnalyzerApp {
         : '';
 
     this.root.innerHTML = `
-      <div class="app-shell ${file ? 'has-nav' : ''}">
+      <div class="app-shell">
         <header class="app-topbar">
           <div class="topbar-left">
             <div class="app-badge mono">ELF</div>
@@ -617,19 +665,19 @@ export class ElfAnalyzerApp {
               <div class="app-title">ARM64 Analyzer</div>
               <div class="app-status">
                 <span id="net-status-dot" class="status-dot ${this.isOnline ? 'online' : 'offline'}"></span>
-                <span id="net-status-label">${this.isOnline ? 'Siap offline' : 'Offline'}</span>
-                ${file ? `<span class="active-file-label mono truncate">${escapeHtml(file.fileName)}</span>` : ''}
+                <span id="net-status-label">${this.isOnline ? 'Offline-ready' : 'Offline'}</span>
+                ${file ? `<span class="active-file-dot">·</span><span class="active-file-label mono truncate">${escapeHtml(file.fileName)}</span>` : ''}
               </div>
             </div>
           </div>
           <div class="topbar-right">
             ${
               this.deferredInstallPrompt
-                ? `<button id="pwa-install-btn" class="btn btn-ghost btn-compact" type="button">Pasang</button>`
+                ? `<button id="pwa-install-btn" class="btn btn-ghost btn-xs" type="button">Pasang</button>`
                 : ''
             }
-            <label class="icon-btn icon-btn-primary file-btn" aria-label="Tambah berkas ELF">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <label class="btn btn-primary btn-xs file-btn" aria-label="Tambah berkas ELF">
+              <span>+ ELF</span>
               <input id="file-picker-top" type="file" multiple hidden />
             </label>
           </div>
@@ -639,13 +687,17 @@ export class ElfAnalyzerApp {
         ${progressHtml}
         ${errorHtml}
 
-        <main class="app-main">${bodyHtml}</main>
+        <main id="app-main" class="app-main">
+          <div class="main-inner">${bodyHtml}</div>
+        </main>
+
         ${file ? this.renderBottomNav() : ''}
         ${sheetHtml}
       </div>
     `;
 
     this.bindEvents();
+    this.setupInfiniteScroll(document.getElementById('app-main'));
   }
 
   private bindEvents(): void {
@@ -713,7 +765,8 @@ export class ElfAnalyzerApp {
           this.activeTab = tab;
           this.disasmOpen = false;
           this.render();
-          window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+          const mainEl = document.getElementById('app-main');
+          if (mainEl) mainEl.scrollTop = 0;
         }
       });
     });
@@ -728,6 +781,8 @@ export class ElfAnalyzerApp {
         this.activeTab = 'symbols';
         this.renderLimit = PAGE_STEP;
         this.render();
+        const mainEl = document.getElementById('app-main');
+        if (mainEl) mainEl.scrollTop = 0;
       });
     });
 
@@ -737,6 +792,8 @@ export class ElfAnalyzerApp {
         file.filter.source = src;
         this.renderLimit = PAGE_STEP;
         this.render();
+        const mainEl = document.getElementById('app-main');
+        if (mainEl) mainEl.scrollTop = 0;
       });
     });
 
@@ -747,6 +804,8 @@ export class ElfAnalyzerApp {
         file.selectedPkg = pkg || null;
         this.renderLimit = PAGE_STEP;
         this.render();
+        const mainEl = document.getElementById('app-main');
+        if (mainEl) mainEl.scrollTop = 0;
       });
     });
 
@@ -772,8 +831,7 @@ export class ElfAnalyzerApp {
     });
 
     document.getElementById('load-more-btn')?.addEventListener('click', () => {
-      this.renderLimit += PAGE_STEP;
-      this.render();
+      this.loadMoreItems();
     });
 
     const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
