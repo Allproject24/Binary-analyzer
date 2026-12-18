@@ -1,0 +1,22 @@
+{
+  "name": "elf-arm64-analyzer-pwa",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "PWA statis offline-first untuk menganalisis, menyimbolisasi, dan mendokumentasikan berkas ELF ARM64/AArch64 (khususnya Go arm64-v8a) 100% di browser.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "capstone-wasm": "^1.0.3",
+    "elfy": "^1.0.0",
+    "jszip": "^3.10.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vite-plugin-pwa": "^0.21.1"
+  }
+}
