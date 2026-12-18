@@ -1,5 +1,8 @@
-node_modules
-dist
-.vercel
-*.log
+node_modules/
+dist/
+dist-ssr/
+*.local
 .DS_Store
+.vercel/
+*.log
+coverage/
