@@ -50,3 +50,10 @@ export function sourceBadgeClass(source: string): string {
       return 'badge';
   }
 }
+
+export function shortPkgName(pkg: string): string {
+  if (!pkg) return 'unknown';
+  const parts = pkg.split('/');
+  if (parts.length <= 2) return pkg;
+  return `…/${parts.slice(-2).join('/')}`;
+}

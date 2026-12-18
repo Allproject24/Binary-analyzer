@@ -1,28 +1,37 @@
 import type {
   CrossFileSearchResult,
-  DisasmFunctionResult,
   UnifiedSymbol,
 } from '../types/elf';
 import type {
   ActiveFileState,
   WorkerRequest,
   WorkerResponse,
-  WorkspaceTab,
 } from '../types/worker';
 import { generateExportZip, triggerDownloadBlob } from '../export/exporter';
-import { escapeHtml, formatBytes, formatHex, sourceBadgeClass } from './format';
+import { escapeHtml, formatBytes } from './format';
 import {
-  renderDisasmView,
+  renderDisasmSheet,
+  renderExportView,
   renderOverview,
-  renderPackagesAndFunctions,
-  renderStringsTab,
-  renderSymbolizerTab,
+  renderStringsView,
+  renderSymbolizerView,
+  renderSymbolsView,
+  type SymbolizeHit,
 } from './renderers';
+
+type NavTab = 'overview' | 'symbols' | 'strings' | 'symbolize' | 'export';
 
 interface PendingWaiter {
   resolve: (msg: WorkerResponse) => void;
   reject: (err: Error) => void;
 }
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+const PAGE_STEP = 80;
 
 export class ElfAnalyzerApp {
   private root: HTMLElement;
@@ -30,7 +39,10 @@ export class ElfAnalyzerApp {
   private waiters = new Map<string, PendingWaiter>();
   private files = new Map<string, ActiveFileState>();
   private activeFileId: string | null = null;
-  private activeTab: WorkspaceTab = 'overview';
+  private activeTab: NavTab = 'overview';
+  private disasmOpen = false;
+  private disasmHint: UnifiedSymbol | null = null;
+  private renderLimit = PAGE_STEP;
   private progressText = '';
   private progressPct = 0;
   private isBusy = false;
@@ -38,9 +50,12 @@ export class ElfAnalyzerApp {
   private isStringsLoading = false;
   private stringsQuery = '';
   private symbolizeInput = '';
-  private symbolizeOutputHtml = '';
+  private symbolizeHits: SymbolizeHit[] = [];
+  private symbolizeSearched = false;
   private errorBanner: string | null = null;
   private reqCounter = 0;
+  private isOnline = navigator.onLine;
+  private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -56,6 +71,25 @@ export class ElfAnalyzerApp {
       this.isBusy = false;
       this.render();
     });
+
+    window.addEventListener('online', () => {
+      this.isOnline = true;
+      this.updateStatusDot();
+    });
+    window.addEventListener('offline', () => {
+      this.isOnline = false;
+      this.updateStatusDot();
+    });
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      this.deferredInstallPrompt = e as BeforeInstallPromptEvent;
+      this.render();
+    });
+    window.addEventListener('appinstalled', () => {
+      this.deferredInstallPrompt = null;
+      this.render();
+    });
+
     this.render();
     this.bindGlobalDrop();
   }
@@ -63,6 +97,17 @@ export class ElfAnalyzerApp {
   private nextReqId(): string {
     this.reqCounter++;
     return `req_${this.reqCounter}_${Date.now()}`;
+  }
+
+  private updateStatusDot(): void {
+    const dot = document.getElementById('net-status-dot');
+    const lbl = document.getElementById('net-status-label');
+    if (dot) {
+      dot.className = this.isOnline ? 'status-dot online' : 'status-dot offline';
+    }
+    if (lbl) {
+      lbl.textContent = this.isOnline ? 'Siap offline' : 'Offline';
+    }
   }
 
   private sendWorker(req: WorkerRequest, transfer?: Transferable[]): Promise<WorkerResponse> {
@@ -96,10 +141,14 @@ export class ElfAnalyzerApp {
   }
 
   private updateProgressDom(): void {
-    const bar = document.getElementById('progress-bar-fill');
+    const bars = document.querySelectorAll<HTMLElement>('.progress-fill');
+    bars.forEach((b) => {
+      b.style.width = `${this.progressPct}%`;
+    });
     const txt = document.getElementById('progress-text');
-    if (bar) bar.style.width = `${this.progressPct}%`;
     if (txt) txt.textContent = this.progressText;
+    const pct = document.getElementById('progress-pct');
+    if (pct) pct.textContent = `${this.progressPct}%`;
   }
 
   private bindGlobalDrop(): void {
@@ -163,6 +212,8 @@ export class ElfAnalyzerApp {
           });
           this.activeFileId = fileId;
           this.activeTab = 'overview';
+          this.disasmOpen = false;
+          this.renderLimit = PAGE_STEP;
         }
       } catch (err) {
         this.errorBanner = `Gagal menganalisis "${file.name}": ${err instanceof Error ? err.message : String(err)}`;
@@ -184,6 +235,7 @@ export class ElfAnalyzerApp {
     if (this.activeFileId === fileId) {
       const next = this.files.keys().next().value as string | undefined;
       this.activeFileId = next ?? null;
+      this.disasmOpen = false;
     }
     this.render();
   }
@@ -197,13 +249,15 @@ export class ElfAnalyzerApp {
     const file = this.getActiveFile();
     if (!file) return;
 
-    const sym = file.summary.symbols.find((s) => s.address === addr);
+    const sym = file.summary.symbols.find((s) => s.address === addr) ?? null;
     if (sym) file.selectedSymbol = sym;
-    this.activeTab = 'disasm';
+    this.disasmHint = sym;
+    this.disasmOpen = true;
 
     const cached = file.disasmCache.get(addr);
     if (cached) {
       file.lastDisasm = cached;
+      this.isDisasmLoading = false;
       this.render();
       return;
     }
@@ -225,6 +279,7 @@ export class ElfAnalyzerApp {
       }
     } catch (err) {
       this.errorBanner = err instanceof Error ? err.message : String(err);
+      this.disasmOpen = false;
     } finally {
       this.isDisasmLoading = false;
       this.render();
@@ -261,6 +316,7 @@ export class ElfAnalyzerApp {
     const file = this.getActiveFile();
     if (!file) return;
     this.symbolizeInput = text;
+    this.symbolizeSearched = true;
 
     const hexRegex = /0x([0-9a-f]{4,16})/gi;
     const foundAddrs: number[] = [];
@@ -274,15 +330,8 @@ export class ElfAnalyzerApp {
       }
     }
 
-    if (foundAddrs.length === 0) {
-      this.symbolizeOutputHtml = `<div class="card muted">Tidak ditemukan alamat hex (format <code>0x...</code>) pada input.</div>`;
-      this.render();
-      return;
-    }
-
     const syms = file.summary.symbols;
-    const rows = foundAddrs.map((addr) => {
-      // Binary search for containing symbol
+    this.symbolizeHits = foundAddrs.map((addr) => {
       let lo = 0;
       let hi = syms.length - 1;
       let match: UnifiedSymbol | null = null;
@@ -298,41 +347,31 @@ export class ElfAnalyzerApp {
       }
 
       if (!match) {
-        return `<tr>
-          <td class="mono">${formatHex(addr)}</td>
-          <td colspan="4" class="muted">Tidak berada dalam rentang fungsi mana pun</td>
-        </tr>`;
+        return {
+          address: addr,
+          symbol: null,
+          offset: 0,
+          stringsPreview: '',
+        };
       }
 
-      const delta = addr - match.address;
       const cachedDis = file.disasmCache.get(match.address);
-      const stringsPreview = cachedDis
-        ? cachedDis.stringsXref
-            .slice(0, 3)
-            .map((x) => `"${x.value.slice(0, 36)}"`)
-            .join(', ')
-        : '— (buka disassembly untuk resolve string)';
+      const stringsPreview =
+        cachedDis && cachedDis.stringsXref.length > 0
+          ? cachedDis.stringsXref
+              .slice(0, 2)
+              .map((x) => `"${x.value.slice(0, 32)}"`)
+              .join(', ')
+          : 'String belum di-cache';
 
-      return `<tr class="clickable-row" data-open-addr="${match.address}">
-        <td class="mono">${formatHex(addr)}</td>
-        <td class="mono"><strong>${escapeHtml(match.funcName)}</strong>+0x${delta.toString(16)}</td>
-        <td class="mono small">${escapeHtml(match.pkgName)}</td>
-        <td><span class="${sourceBadgeClass(match.source)}">${escapeHtml(match.source)}</span></td>
-        <td class="mono small muted">${escapeHtml(stringsPreview)}</td>
-      </tr>`;
+      return {
+        address: addr,
+        symbol: match,
+        offset: addr - match.address,
+        stringsPreview,
+      };
     });
 
-    this.symbolizeOutputHtml = `
-      <section class="card">
-        <h3>Hasil Simbolisasi (${foundAddrs.length} alamat)</h3>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead><tr><th>Alamat Input</th><th>Fungsi Go + Offset</th><th>Paket</th><th>Sumber</th><th>Referensi String</th></tr></thead>
-            <tbody>${rows.join('')}</tbody>
-          </table>
-        </div>
-      </section>
-    `;
     this.render();
   }
 
@@ -342,11 +381,10 @@ export class ElfAnalyzerApp {
 
     this.isBusy = true;
     this.progressPct = 10;
-    this.progressText = 'Menyiapkan disassembly batch untuk ekspor ZIP…';
+    this.progressText = 'Menyiapkan disassembly batch…';
     this.render();
 
     try {
-      // Export cached functions + top priority Go functions (up to 100 functions)
       const addrSet = new Set<number>(file.disasmCache.keys());
       for (const s of file.summary.symbols) {
         if (addrSet.size >= 100) break;
@@ -371,7 +409,7 @@ export class ElfAnalyzerApp {
 
       if (res.type === 'DISASM_BATCH_DONE') {
         this.progressPct = 95;
-        this.progressText = 'Mengompresi paket ZIP (JSZip)…';
+        this.progressText = 'Mengompresi paket ZIP…';
         this.updateProgressDom();
 
         const blob = await generateExportZip(
@@ -392,7 +430,7 @@ export class ElfAnalyzerApp {
 
   private getFilteredSymbols(file: ActiveFileState): UnifiedSymbol[] {
     const q = file.filter.query.trim().toLowerCase();
-    const pkgFilter = file.filter.pkg || file.selectedPkg || '';
+    const pkgFilter = file.filter.pkg;
     const srcFilter = file.filter.source;
 
     return file.summary.symbols.filter((s) => {
@@ -401,9 +439,8 @@ export class ElfAnalyzerApp {
       if (!q) return true;
       if (s.fullName.toLowerCase().includes(q)) return true;
       if (s.pkgName.toLowerCase().includes(q)) return true;
-      if (formatHex(s.address).toLowerCase().includes(q)) return true;
-      if (s.address.toString(16).toLowerCase().includes(q.replace(/^0x/, ''))) return true;
-      // Also match cached disassembly strings
+      const hex = `0x${s.address.toString(16)}`;
+      if (hex.includes(q.replace(/^0x/, ''))) return true;
       const cached = file.disasmCache.get(s.address);
       if (cached && cached.stringsXref.some((sx) => sx.value.toLowerCase().includes(q))) {
         return true;
@@ -421,7 +458,7 @@ export class ElfAnalyzerApp {
         if (
           s.fullName.toLowerCase().includes(q) ||
           s.pkgName.toLowerCase().includes(q) ||
-          formatHex(s.address).toLowerCase().includes(q)
+          `0x${s.address.toString(16)}`.includes(q.replace(/^0x/, ''))
         ) {
           results.push({
             fileId: file.fileId,
@@ -429,7 +466,7 @@ export class ElfAnalyzerApp {
             symbol: s,
             matchType: s.pkgName.toLowerCase().includes(q)
               ? 'pkg'
-              : formatHex(s.address).toLowerCase().includes(q)
+              : s.address.toString(16).includes(q.replace(/^0x/, ''))
                 ? 'address'
                 : 'name',
           });
@@ -440,39 +477,92 @@ export class ElfAnalyzerApp {
     return results;
   }
 
+  private renderBottomNav(): string {
+    const items: Array<{ id: NavTab; label: string; icon: string }> = [
+      {
+        id: 'overview',
+        label: 'Ringkasan',
+        icon: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+      },
+      {
+        id: 'symbols',
+        label: 'Simbol',
+        icon: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+      },
+      {
+        id: 'strings',
+        label: 'String',
+        icon: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+      },
+      {
+        id: 'symbolize',
+        label: 'Log',
+        icon: '<path d="M4 7h10M4 12h16M4 17h12"/><circle cx="18" cy="7" r="2"/>',
+      },
+      {
+        id: 'export',
+        label: 'Ekspor',
+        icon: '<path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 19h16"/>',
+      },
+    ];
+
+    return `
+      <nav class="bottom-nav" aria-label="Navigasi utama">
+        ${items
+          .map(
+            (item) => `<button class="nav-item ${this.activeTab === item.id ? 'active' : ''}" data-tab="${item.id}" type="button">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${item.icon}</svg>
+              <span>${item.label}</span>
+            </button>`,
+          )
+          .join('')}
+      </nav>
+    `;
+  }
+
   private render(): void {
     const file = this.getActiveFile();
     const tabsHtml = Array.from(this.files.values())
       .map(
-        (f) => `<div class="file-tab ${f.fileId === this.activeFileId ? 'active' : ''}" data-file-tab="${escapeHtml(f.fileId)}">
-          <span class="mono">${escapeHtml(f.fileName)}</span>
-          <button class="tab-close" data-close-file="${escapeHtml(f.fileId)}" title="Tutup file">×</button>
+        (f) => `<div class="file-chip ${f.fileId === this.activeFileId ? 'active' : ''}" data-file-tab="${escapeHtml(f.fileId)}">
+          <span class="file-chip-name mono">${escapeHtml(f.fileName)}</span>
+          <button class="file-chip-close" data-close-file="${escapeHtml(f.fileId)}" aria-label="Tutup ${escapeHtml(f.fileName)}">×</button>
         </div>`,
       )
       .join('');
 
-    const progressHtml = this.isBusy
-      ? `<div class="progress-bar-wrap">
-          <div class="progress-meta"><span id="progress-text">${escapeHtml(this.progressText)}</span><span>${this.progressPct}%</span></div>
-          <div class="progress-track"><div id="progress-bar-fill" class="progress-fill" style="width:${this.progressPct}%"></div></div>
+    const progressHtml =
+      this.isBusy && this.activeTab !== 'export'
+        ? `<div class="progress-banner">
+            <div class="progress-meta"><span id="progress-text">${escapeHtml(this.progressText)}</span><span id="progress-pct">${this.progressPct}%</span></div>
+            <div class="progress-track"><div class="progress-fill" style="width:${this.progressPct}%"></div></div>
+          </div>`
+        : '';
+
+    const errorHtml = this.errorBanner
+      ? `<div class="alert alert-error">
+          <span>${escapeHtml(this.errorBanner)}</span>
+          <button class="btn-text" id="dismiss-err" type="button">Tutup</button>
         </div>`
       : '';
 
-    const errorHtml = this.errorBanner
-      ? `<div class="alert alert-error"><span>${escapeHtml(this.errorBanner)}</span><button class="btn-link" id="dismiss-err">Tutup</button></div>`
-      : '';
-
-    let mainBody = '';
+    let bodyHtml = '';
     if (!file) {
-      mainBody = `
-        <div class="dropzone" id="dropzone">
-          <div class="dropzone-icon">📦</div>
-          <h2>Tarik &amp; Lepas Berkas ELF ARM64/AArch64</h2>
-          <p class="muted">Mendukung biner Go 1.18–1.26 (arm64-v8a, ukuran 10–50 MB) dan multi-file.<br/>Seluruh analisis berjalan 100% lokal di browser tanpa upload atau server.</p>
-          <label class="btn btn-primary file-btn">
+      bodyHtml = `
+        <div class="empty-hero">
+          <div class="hero-icon mono">ELF64</div>
+          <h1>ELF ARM64 Analyzer</h1>
+          <p class="muted">Analisis biner Go <code>arm64-v8a</code> (10–50 MB), simbolisasi stack trace, dan dokumentasi disassembly langsung di browser. 100% lokal, tanpa upload.</p>
+          <label class="btn btn-primary btn-lg file-btn">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
             Pilih Berkas ELF
             <input id="file-picker" type="file" multiple hidden />
           </label>
+          <div class="hero-meta">
+            <span class="meta-chip">Offline PWA</span>
+            <span class="meta-chip">Multi-file</span>
+            <span class="meta-chip">Go 1.18–1.26</span>
+          </div>
         </div>
       `;
     } else {
@@ -481,52 +571,78 @@ export class ElfAnalyzerApp {
         ? this.getCrossFileResults(file.filter.query)
         : [];
 
-      let tabContent = '';
       if (this.activeTab === 'overview') {
-        tabContent = renderOverview(file);
-      } else if (this.activeTab === 'packages') {
-        tabContent = renderPackagesAndFunctions(file, filteredSymbols, crossResults);
-      } else if (this.activeTab === 'disasm') {
-        tabContent = renderDisasmView(file, file.lastDisasm, this.isDisasmLoading);
+        bodyHtml = renderOverview(file);
+      } else if (this.activeTab === 'symbols') {
+        bodyHtml = renderSymbolsView(
+          file,
+          filteredSymbols,
+          crossResults,
+          this.renderLimit,
+          this.files.size,
+        );
       } else if (this.activeTab === 'strings') {
-        tabContent = renderStringsTab(file.stringHits, this.stringsQuery, this.isStringsLoading);
+        bodyHtml = renderStringsView(
+          file.stringHits,
+          this.stringsQuery,
+          this.isStringsLoading,
+        );
       } else if (this.activeTab === 'symbolize') {
-        tabContent = renderSymbolizerTab(this.symbolizeInput, this.symbolizeOutputHtml);
+        bodyHtml = renderSymbolizerView(
+          this.symbolizeInput,
+          this.symbolizeHits,
+          this.symbolizeSearched,
+        );
+      } else if (this.activeTab === 'export') {
+        bodyHtml = renderExportView(
+          file,
+          this.isBusy,
+          this.progressText,
+          this.progressPct,
+        );
       }
-
-      mainBody = `
-        <nav class="subnav">
-          <button class="subnav-btn ${this.activeTab === 'overview' ? 'active' : ''}" data-tab="overview">Ringkasan ELF</button>
-          <button class="subnav-btn ${this.activeTab === 'packages' ? 'active' : ''}" data-tab="packages">Paket &amp; Fungsi (${file.summary.packages.length})</button>
-          <button class="subnav-btn ${this.activeTab === 'disasm' ? 'active' : ''}" data-tab="disasm">Disassembly</button>
-          <button class="subnav-btn ${this.activeTab === 'strings' ? 'active' : ''}" data-tab="strings">String Data</button>
-          <button class="subnav-btn ${this.activeTab === 'symbolize' ? 'active' : ''}" data-tab="symbolize">Simbolisasi Log</button>
-        </nav>
-        <div class="workspace-body">${tabContent}</div>
-      `;
     }
 
+    const sheetHtml =
+      file && this.disasmOpen
+        ? renderDisasmSheet(file.lastDisasm, this.isDisasmLoading, this.disasmHint)
+        : '';
+
     this.root.innerHTML = `
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-badge mono">ELF64</span>
-          <div>
-            <div class="brand-title">ELF ARM64 Analyzer</div>
-            <div class="brand-sub">Offline PWA · 100% Lokal di Browser</div>
+      <div class="app-shell ${file ? 'has-nav' : ''}">
+        <header class="app-topbar">
+          <div class="topbar-left">
+            <div class="app-badge mono">ELF</div>
+            <div class="topbar-titles">
+              <div class="app-title">ARM64 Analyzer</div>
+              <div class="app-status">
+                <span id="net-status-dot" class="status-dot ${this.isOnline ? 'online' : 'offline'}"></span>
+                <span id="net-status-label">${this.isOnline ? 'Siap offline' : 'Offline'}</span>
+                ${file ? `<span class="active-file-dot">·</span><span class="active-file-label mono truncate">${escapeHtml(file.fileName)}</span>` : ''}
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="topbar-actions">
-          <label class="btn btn-secondary file-btn">
-            + Tambah ELF
-            <input id="file-picker-top" type="file" multiple hidden />
-          </label>
-          ${file ? `<button id="export-zip-btn" class="btn btn-primary" ${this.isBusy ? 'disabled' : ''}>Ekspor ZIP</button>` : ''}
-        </div>
-      </header>
-      ${tabsHtml ? `<div class="file-tabs">${tabsHtml}</div>` : ''}
-      ${progressHtml}
-      ${errorHtml}
-      <main class="container">${mainBody}</main>
+          <div class="topbar-right">
+            ${
+              this.deferredInstallPrompt
+                ? `<button id="pwa-install-btn" class="btn btn-ghost btn-compact" type="button">Pasang</button>`
+                : ''
+            }
+            <label class="btn btn-primary btn-compact file-btn" aria-label="Tambah berkas ELF">
+              <span>+ ELF</span>
+              <input id="file-picker-top" type="file" multiple hidden />
+            </label>
+          </div>
+        </header>
+
+        ${tabsHtml ? `<div class="file-strip" role="tablist" aria-label="Berkas terbuka">${tabsHtml}</div>` : ''}
+        ${progressHtml}
+        ${errorHtml}
+
+        <main class="app-main">${bodyHtml}</main>
+        ${file ? this.renderBottomNav() : ''}
+        ${sheetHtml}
+      </div>
     `;
 
     this.bindEvents();
@@ -548,8 +664,20 @@ export class ElfAnalyzerApp {
       }
     }
 
+    document.getElementById('pwa-install-btn')?.addEventListener('click', async () => {
+      if (!this.deferredInstallPrompt) return;
+      await this.deferredInstallPrompt.prompt();
+      this.deferredInstallPrompt = null;
+      this.render();
+    });
+
     document.getElementById('dismiss-err')?.addEventListener('click', () => {
       this.errorBanner = null;
+      this.render();
+    });
+
+    document.getElementById('disasm-back-btn')?.addEventListener('click', () => {
+      this.disasmOpen = false;
       this.render();
     });
 
@@ -563,6 +691,8 @@ export class ElfAnalyzerApp {
         const fid = (el as HTMLElement).dataset.fileTab;
         if (fid && this.files.has(fid)) {
           this.activeFileId = fid;
+          this.disasmOpen = false;
+          this.renderLimit = PAGE_STEP;
           this.render();
         }
       });
@@ -578,10 +708,12 @@ export class ElfAnalyzerApp {
 
     this.root.querySelectorAll('[data-tab]').forEach((el) => {
       el.addEventListener('click', () => {
-        const tab = (el as HTMLElement).dataset.tab as WorkspaceTab | undefined;
+        const tab = (el as HTMLElement).dataset.tab as NavTab | undefined;
         if (tab) {
           this.activeTab = tab;
+          this.disasmOpen = false;
           this.render();
+          window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
         }
       });
     });
@@ -589,18 +721,58 @@ export class ElfAnalyzerApp {
     const file = this.getActiveFile();
     if (!file) return;
 
-    this.root.querySelectorAll('[data-pkg]').forEach((el) => {
+    this.root.querySelectorAll('[data-filter-jump]').forEach((el) => {
       el.addEventListener('click', () => {
-        const pkg = (el as HTMLElement).dataset.pkg ?? '';
-        file.selectedPkg = pkg;
-        file.filter.pkg = pkg;
+        const src = (el as HTMLElement).dataset.filterJump ?? '';
+        file.filter.source = src;
+        this.activeTab = 'symbols';
+        this.renderLimit = PAGE_STEP;
         this.render();
       });
     });
 
-    document.getElementById('clear-pkg-btn')?.addEventListener('click', () => {
-      file.selectedPkg = null;
+    this.root.querySelectorAll('[data-chip-source]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const src = (el as HTMLElement).dataset.chipSource ?? '';
+        file.filter.source = src;
+        this.renderLimit = PAGE_STEP;
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll('[data-chip-pkg]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const pkg = (el as HTMLElement).dataset.chipPkg ?? '';
+        file.filter.pkg = pkg;
+        file.selectedPkg = pkg || null;
+        this.renderLimit = PAGE_STEP;
+        this.render();
+      });
+    });
+
+    document.getElementById('toggle-cross-btn')?.addEventListener('click', () => {
+      file.filter.crossFile = !file.filter.crossFile;
+      this.renderLimit = PAGE_STEP;
+      this.render();
+    });
+
+    document.getElementById('reset-filters-btn')?.addEventListener('click', () => {
+      file.filter.query = '';
       file.filter.pkg = '';
+      file.filter.source = '';
+      file.selectedPkg = null;
+      this.renderLimit = PAGE_STEP;
+      this.render();
+    });
+
+    document.getElementById('clear-search-btn')?.addEventListener('click', () => {
+      file.filter.query = '';
+      this.renderLimit = PAGE_STEP;
+      this.render();
+    });
+
+    document.getElementById('load-more-btn')?.addEventListener('click', () => {
+      this.renderLimit += PAGE_STEP;
       this.render();
     });
 
@@ -609,6 +781,7 @@ export class ElfAnalyzerApp {
       let timer: number | undefined;
       searchInput.addEventListener('input', () => {
         file.filter.query = searchInput.value;
+        this.renderLimit = PAGE_STEP;
         window.clearTimeout(timer);
         timer = window.setTimeout(() => {
           this.render();
@@ -621,25 +794,6 @@ export class ElfAnalyzerApp {
         }, 120);
       });
     }
-
-    const filterPkg = document.getElementById('filter-pkg') as HTMLSelectElement | null;
-    filterPkg?.addEventListener('change', () => {
-      file.filter.pkg = filterPkg.value;
-      file.selectedPkg = filterPkg.value || null;
-      this.render();
-    });
-
-    const filterSource = document.getElementById('filter-source') as HTMLSelectElement | null;
-    filterSource?.addEventListener('change', () => {
-      file.filter.source = filterSource.value;
-      this.render();
-    });
-
-    const filterCross = document.getElementById('filter-cross') as HTMLInputElement | null;
-    filterCross?.addEventListener('change', () => {
-      file.filter.crossFile = filterCross.checked;
-      this.render();
-    });
 
     this.root.querySelectorAll('[data-open-addr]').forEach((el) => {
       el.addEventListener('click', () => {
@@ -667,9 +821,8 @@ export class ElfAnalyzerApp {
       if (e.key === 'Enter') void this.runStringSearch(strInput.value);
     });
 
-    const symBtn = document.getElementById('symbolize-btn');
     const symInput = document.getElementById('symbolize-input') as HTMLTextAreaElement | null;
-    symBtn?.addEventListener('click', () => {
+    document.getElementById('symbolize-btn')?.addEventListener('click', () => {
       this.runSymbolize(symInput?.value ?? '');
     });
   }

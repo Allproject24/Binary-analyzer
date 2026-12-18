@@ -44,8 +44,8 @@ export default defineConfig({
         scope: '/',
         display: 'standalone',
         orientation: 'any',
-        background_color: '#0b1020',
-        theme_color: '#0b1020',
+        background_color: '#0f172a',
+        theme_color: '#0f172a',
         lang: 'id',
         icons: [
           {
