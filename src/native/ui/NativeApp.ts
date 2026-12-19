@@ -1,10 +1,11 @@
 import type {
   CrossFileSearchResult,
+  StringXrefGroupEntry,
   SymbolizeHit,
   UnifiedSymbol,
 } from '../../core/types/elf';
 import type { WorkerRequest, WorkerResponse } from '../../core/types/worker';
-import { formatNumber } from '../../core/ui/format';
+import { escapeHtml, formatHex, formatNumber } from '../../core/ui/format';
 import {
   createSymbolRowElement,
   getSymbolDisplayData,
@@ -16,19 +17,31 @@ import {
   type TabBarItem,
 } from '../../core/ui/components';
 import { triggerDownloadBlob } from '../../core/zip/writer';
-import type { NativeActiveFileState, NativeAnalysisSummary, NativeTab } from '../types';
+import type {
+  FindInFileMode,
+  NativeActiveFileState,
+  NativeAnalysisSummary,
+  NativeTab,
+} from '../types';
 import { generateNativeExportZip } from '../export/nativeZip';
+import { parseHexPattern, searchBytesInBuffer } from '../parsers/rawStrings';
+import {
+  renderFindInFileDetail,
+  renderFindInFileView,
+  type FindInFileResultItem,
+  type FindInFileState,
+} from './findInFileView';
 import {
   buildNativeModeBadge,
   renderNativeExportView,
   renderNativeImpExpView,
   renderNativeOverview,
-  renderNativeStringsView,
   renderNativeSymbolsShell,
   symbolMatchesCategory,
 } from './renderers';
 
 const BATCH_SIZE = 60;
+const FIND_PAGE_SIZE = 200;
 
 export interface NativeAppHost {
   sendWorker: (
@@ -42,6 +55,7 @@ export interface NativeAppHost {
   setError: (msg: string | null) => void;
   getCrossFileResults: (query: string) => CrossFileSearchResult[];
   getFileCount: () => number;
+  getRawBytes: (fileId: string) => ArrayBuffer | null;
   jumpToFileSymbol: (fileId: string, addr: number) => void;
 }
 
@@ -87,14 +101,24 @@ export class NativeApp {
   private loadedItems: Array<UnifiedSymbol | CrossFileSearchResult> = [];
   private renderedCount = 0;
   private isDisasmLoading = false;
-  private isStringsLoading = false;
-  private stringsQuery = '';
   private selectedCategory = '';
   private symbolizeInput = '';
   private symbolizeHits: SymbolizeHit[] = [];
   private symbolizeSearched = false;
   private loadMoreObserver: IntersectionObserver | null = null;
   private searchTimer: number | undefined;
+  private findTimer: number | undefined;
+  private readonly xrefByAddr = new Map<number, StringXrefGroupEntry>();
+  private findState: FindInFileState = {
+    mode: 'text',
+    query: '',
+    matchCase: false,
+    results: [],
+    activeIndex: 0,
+    shownCount: FIND_PAGE_SIZE,
+    error: null,
+    detailOpen: false,
+  };
 
   constructor(
     fileId: string,
@@ -112,6 +136,10 @@ export class NativeApp {
       stringHits: [],
       filter: { query: '', pkg: '', source: '', crossFile: false },
     };
+    for (const entry of summary.stringXrefGroups) {
+      this.xrefByAddr.set(entry.addr, entry);
+    }
+    this.runFindSearch();
   }
 
   getBadgeLabel(): string {
@@ -148,10 +176,10 @@ export class NativeApp {
       );
     }
     if (this.activeTab === 'strings') {
-      return renderNativeStringsView(
-        this.file.stringHits,
-        this.stringsQuery,
-        this.isStringsLoading,
+      return renderFindInFileView(
+        this.findState,
+        this.file.summary.rawStrings.length,
+        this.file.summary.rawStringsTotalFound,
       );
     }
     if (this.activeTab === 'log') {
@@ -166,6 +194,19 @@ export class NativeApp {
   }
 
   renderDetail(): string {
+    if (this.findState.detailOpen) {
+      const item = this.findState.results[this.findState.activeIndex];
+      if (item) {
+        const buf = this.host.getRawBytes(this.file.fileId);
+        const bytes = buf ? new Uint8Array(buf) : null;
+        return renderFindInFileDetail(
+          item,
+          this.file.summary.rawStrings,
+          this.xrefByAddr,
+          bytes,
+        );
+      }
+    }
     if (!this.detailOpen) return '';
     return renderDetailView(
       this.file.lastDisasm,
@@ -179,6 +220,7 @@ export class NativeApp {
     this.disconnectObserver();
     if (this.activeTab === 'symbols') {
       this.appendSymbolBatch();
+      this.renderSymbolTabStringMatches();
       this.setupInfiniteScroll();
     }
   }
@@ -192,9 +234,11 @@ export class NativeApp {
 
   closeDetail(): void {
     this.detailOpen = false;
+    this.findState.detailOpen = false;
   }
 
   async openFunctionDetail(addr: number): Promise<void> {
+    this.findState.detailOpen = false;
     const sym = this.file.summary.symbols.find((s) => s.address === addr) ?? null;
     if (sym) this.file.selectedSymbol = sym;
     this.detailHint = sym;
@@ -240,10 +284,96 @@ export class NativeApp {
         if (tab) {
           this.activeTab = tab;
           this.detailOpen = false;
+          this.findState.detailOpen = false;
           this.host.renderAll();
           const scroller = document.getElementById('main-scroll');
           if (scroller) scroller.scrollTop = 0;
         }
+        return true;
+      }
+      case 'find-mode': {
+        const mode = el.dataset.mode as FindInFileMode | undefined;
+        if (mode === 'text' || mode === 'hex' || mode === 'regex') {
+          this.findState.mode = mode;
+          this.findState.shownCount = FIND_PAGE_SIZE;
+          this.findState.activeIndex = 0;
+          this.runFindSearch();
+          this.host.renderAll();
+        }
+        return true;
+      }
+      case 'find-clear': {
+        this.findState.query = '';
+        this.findState.shownCount = FIND_PAGE_SIZE;
+        this.findState.activeIndex = 0;
+        this.runFindSearch();
+        this.host.renderAll();
+        return true;
+      }
+      case 'find-prev': {
+        const n = this.findState.results.length;
+        if (n > 0) {
+          this.findState.activeIndex = (this.findState.activeIndex - 1 + n) % n;
+          if (this.findState.activeIndex >= this.findState.shownCount) {
+            this.findState.shownCount = this.findState.activeIndex + 1;
+          }
+          this.host.renderAll();
+          this.scrollActiveFindRowIntoView();
+        }
+        return true;
+      }
+      case 'find-next': {
+        const n = this.findState.results.length;
+        if (n > 0) {
+          this.findState.activeIndex = (this.findState.activeIndex + 1) % n;
+          if (this.findState.activeIndex >= this.findState.shownCount) {
+            this.findState.shownCount = Math.min(n, this.findState.activeIndex + FIND_PAGE_SIZE);
+          }
+          this.host.renderAll();
+          this.scrollActiveFindRowIntoView();
+        }
+        return true;
+      }
+      case 'find-select': {
+        const idx = Number(el.dataset.idx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < this.findState.results.length) {
+          this.findState.activeIndex = idx;
+          this.findState.detailOpen = true;
+          this.host.renderAll();
+        }
+        return true;
+      }
+      case 'find-detail': {
+        const idx = Number(el.dataset.idx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < this.findState.results.length) {
+          this.findState.activeIndex = idx;
+          this.findState.detailOpen = true;
+          this.host.renderAll();
+        }
+        return true;
+      }
+      case 'close-find-detail': {
+        this.findState.detailOpen = false;
+        this.host.renderAll();
+        return true;
+      }
+      case 'find-more': {
+        this.findState.shownCount += FIND_PAGE_SIZE;
+        this.host.renderAll();
+        return true;
+      }
+      case 'jump-string-search': {
+        const q = el.dataset.query ?? this.file.filter.query;
+        const mode = (el.dataset.mode as FindInFileMode | undefined) ?? 'text';
+        this.findState.mode = mode;
+        this.findState.query = q;
+        this.findState.shownCount = FIND_PAGE_SIZE;
+        this.findState.activeIndex = 0;
+        this.runFindSearch();
+        this.activeTab = 'strings';
+        this.host.renderAll();
+        const scroller = document.getElementById('main-scroll');
+        if (scroller) scroller.scrollTop = 0;
         return true;
       }
       case 'filter-jump': {
@@ -311,11 +441,6 @@ export class NativeApp {
         this.host.renderAll();
         return true;
       }
-      case 'search-strings': {
-        const input = document.getElementById('strings-search-input') as HTMLInputElement | null;
-        void this.runStringSearch(input?.value ?? '');
-        return true;
-      }
       case 'run-symbolize': {
         const ta = document.getElementById('symbolize-input') as HTMLTextAreaElement | null;
         this.symbolizeInput = ta?.value ?? '';
@@ -349,19 +474,180 @@ export class NativeApp {
       }, 120);
       return true;
     }
+    if (target.id === 'find-in-file-input') {
+      this.findState.query = target.value;
+      this.findState.shownCount = FIND_PAGE_SIZE;
+      this.findState.activeIndex = 0;
+      window.clearTimeout(this.findTimer);
+      this.findTimer = window.setTimeout(() => {
+        this.runFindSearch();
+        this.refreshFindListOnly();
+      }, 140);
+      return true;
+    }
+    if (target.id === 'find-match-case') {
+      this.findState.matchCase = target.checked;
+      this.findState.activeIndex = 0;
+      this.runFindSearch();
+      this.host.renderAll();
+      return true;
+    }
     return false;
   }
 
   handleKeydown(e: KeyboardEvent, target: HTMLElement): boolean {
-    if (
-      e.key === 'Enter' &&
-      target.id === 'strings-search-input' &&
-      target instanceof HTMLInputElement
-    ) {
-      void this.runStringSearch(target.value);
+    if (e.key === 'Enter' && target.id === 'find-in-file-input') {
+      window.clearTimeout(this.findTimer);
+      this.runFindSearch();
+      this.host.renderAll();
       return true;
     }
     return false;
+  }
+
+  private scrollActiveFindRowIntoView(): void {
+    const active = document.querySelector<HTMLElement>('.find-row.is-active');
+    active?.scrollIntoView({ block: 'nearest' });
+  }
+
+  private runFindSearch(): void {
+    const { mode, query, matchCase } = this.findState;
+    const rawStrings = this.file.summary.rawStrings;
+    this.findState.error = null;
+    this.findState.results = [];
+
+    if (mode === 'text') {
+      const q = query;
+      if (!q) {
+        this.findState.results = rawStrings.map((s, idx) => ({
+          kind: 'string',
+          offset: s.offset,
+          addr: s.addr,
+          length: s.length,
+          preview: s.text,
+          section: s.section,
+          rawIndex: idx,
+          count: s.count,
+        }));
+        return;
+      }
+      const needle = matchCase ? q : q.toLowerCase();
+      for (let i = 0; i < rawStrings.length; i++) {
+        const s = rawStrings[i];
+        const hay = matchCase ? s.text : s.text.toLowerCase();
+        const pos = hay.indexOf(needle);
+        if (pos >= 0) {
+          this.findState.results.push({
+            kind: 'string',
+            offset: s.offset,
+            addr: s.addr,
+            length: s.length,
+            preview: s.text,
+            section: s.section,
+            rawIndex: i,
+            count: s.count,
+            matchStart: pos,
+            matchLen: q.length,
+          });
+        }
+      }
+      return;
+    }
+
+    if (mode === 'regex') {
+      if (!query) {
+        this.findState.results = rawStrings.map((s, idx) => ({
+          kind: 'string',
+          offset: s.offset,
+          addr: s.addr,
+          length: s.length,
+          preview: s.text,
+          section: s.section,
+          rawIndex: idx,
+          count: s.count,
+        }));
+        return;
+      }
+      let re: RegExp;
+      try {
+        re = new RegExp(query, matchCase ? 'g' : 'gi');
+      } catch (err) {
+        this.findState.error = `Regex tidak valid: ${err instanceof Error ? err.message : String(err)}`;
+        return;
+      }
+      for (let i = 0; i < rawStrings.length; i++) {
+        const s = rawStrings[i];
+        re.lastIndex = 0;
+        const m = re.exec(s.text);
+        if (m) {
+          this.findState.results.push({
+            kind: 'string',
+            offset: s.offset,
+            addr: s.addr,
+            length: s.length,
+            preview: s.text,
+            section: s.section,
+            rawIndex: i,
+            count: s.count,
+            matchStart: m.index,
+            matchLen: Math.max(1, m[0].length),
+          });
+        }
+      }
+      return;
+    }
+
+    // HEX mode: scan entire file bytes
+    const parsed = parseHexPattern(query);
+    if (parsed.error) {
+      this.findState.error = parsed.error;
+      return;
+    }
+    if (parsed.bytes.length === 0) return;
+    const rawBuf = this.host.getRawBytes(this.file.fileId);
+    if (!rawBuf) {
+      this.findState.error = 'Buffer file tidak tersedia untuk pencarian HEX.';
+      return;
+    }
+    const matches = searchBytesInBuffer(
+      new Uint8Array(rawBuf),
+      parsed.bytes,
+      this.file.summary.programHeaders,
+      1000,
+    );
+    this.findState.results = matches.map((m) => ({
+      kind: 'hex',
+      offset: m.offset,
+      addr: m.addr,
+      length: m.length,
+      preview: m.hexPreview,
+      section: 'file-bytes',
+    }));
+  }
+
+  private refreshFindListOnly(): void {
+    if (this.activeTab !== 'strings') return;
+    const total = this.findState.results.length;
+    const shown = Math.min(total, this.findState.shownCount);
+    const counter = document.querySelector('.find-counter');
+    if (counter) {
+      counter.textContent =
+        total > 0
+          ? `${formatNumber(this.findState.activeIndex + 1)} of ${formatNumber(total)}`
+          : 'Tidak ada hasil';
+    }
+    const listEl = document.querySelector('.find-list');
+    if (!listEl) {
+      this.host.renderAll();
+      return;
+    }
+    this.host.renderAll();
+    const input = document.getElementById('find-in-file-input') as HTMLInputElement | null;
+    if (input) {
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+    void shown;
   }
 
   private getFilteredSymbols(): UnifiedSymbol[] {
@@ -381,6 +667,60 @@ export class NativeApp {
       }
       return false;
     });
+  }
+
+  private renderSymbolTabStringMatches(): void {
+    const q = this.file.filter.query.trim();
+    const listEl = document.getElementById('symbols-list');
+    if (!listEl || !q) return;
+
+    const old = document.getElementById('sym-string-matches');
+    if (old) old.remove();
+
+    const needle = q.toLowerCase();
+    const matchedStrings: FindInFileResultItem[] = [];
+    const rawStrings = this.file.summary.rawStrings;
+    for (let i = 0; i < rawStrings.length && matchedStrings.length < 30; i++) {
+      const s = rawStrings[i];
+      if (s.text.toLowerCase().includes(needle)) {
+        matchedStrings.push({
+          kind: 'string',
+          offset: s.offset,
+          addr: s.addr,
+          length: s.length,
+          preview: s.text,
+          section: s.section,
+          rawIndex: i,
+        });
+      }
+    }
+
+    const wrap = document.createElement('div');
+    wrap.id = 'sym-string-matches';
+    wrap.className = 'stack-8';
+    wrap.style.marginTop = '12px';
+
+    if (matchedStrings.length > 0) {
+      const rows = matchedStrings
+        .map(
+          (m) => `<button type="button" class="xref-fn-btn" data-action="jump-string-search" data-mode="text" data-query="${escapeHtml(q)}">
+            <span class="mono truncate">${escapeHtml(m.preview.slice(0, 80))}</span>
+            <span class="mono muted tiny">${formatHex(m.addr || m.offset)}</span>
+          </button>`,
+        )
+        .join('');
+      wrap.innerHTML = `<div class="section-heading">String <span class="badge-green-sm">${matchedStrings.length}</span></div><div class="card card-pad-sm">${rows}</div>`;
+      listEl.after(wrap);
+      return;
+    }
+
+    if (this.loadedItems.length === 0) {
+      const hexCheck = parseHexPattern(q);
+      if (!hexCheck.error && hexCheck.bytes.length >= 2) {
+        wrap.innerHTML = `<div class="card card-pad-sm"><button type="button" class="btn btn-secondary btn-block btn-h44" data-action="jump-string-search" data-mode="hex" data-query="${escapeHtml(q)}">Cari sebagai HEX di tab String</button></div>`;
+        listEl.after(wrap);
+      }
+    }
   }
 
   private appendSymbolBatch(): void {
@@ -460,7 +800,7 @@ export class NativeApp {
     const status = document.querySelector('.list-status');
     if (status) {
       const showCross = this.file.filter.crossFile && this.file.filter.query.trim().length > 0;
-      status.innerHTML = `<span><strong>${formatNumber(this.loadedItems.length)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>${
+      status.innerHTML = `<span><strong>${formatNumber(this.loadedItems.length)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'} <span class="badge-blue-sm">Simbol</span></span>${
         this.file.filter.source || this.file.filter.query || this.selectedCategory
           ? `<button type="button" class="btn-link" data-action="reset-filters">Reset</button>`
           : `<span>Tap untuk detail</span>`
@@ -473,32 +813,8 @@ export class NativeApp {
     }
 
     this.appendSymbolBatch();
+    this.renderSymbolTabStringMatches();
     this.setupInfiniteScroll();
-  }
-
-  private async runStringSearch(query: string): Promise<void> {
-    this.stringsQuery = query;
-    this.isStringsLoading = true;
-    this.host.renderAll();
-    try {
-      const res = await this.host.sendWorker({
-        type: 'INDEX_STRINGS',
-        mode: 'native',
-        requestId: this.host.nextReqId(),
-        fileId: this.file.fileId,
-        query,
-        limit: 400,
-      });
-      if (res.type === 'STRINGS_INDEX_DONE') {
-        this.file.stringHits = res.hits;
-        this.file.summary.stringsCount = res.hits.length;
-      }
-    } catch (err) {
-      this.host.setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      this.isStringsLoading = false;
-      this.host.renderAll();
-    }
   }
 
   private async handleExportNativeZip(): Promise<void> {

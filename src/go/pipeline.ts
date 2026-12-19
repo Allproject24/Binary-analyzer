@@ -14,6 +14,8 @@ import { parseGoBuildInfo } from './parsers/buildinfo';
 import { parseGopclntab } from './parsers/gopclntab';
 import { mergeAndGroupGoSymbols } from './parsers/goSymbols';
 import { buildGoXrefAndCallGraph } from './parsers/goXref';
+import { parseGoRuntimeTypes } from './parsers/goTypes';
+import { buildGoFuncSignatures } from './parsers/goSignatures';
 import { disassembleAndAnnotateGoFunction } from './disasm/goAnnotator';
 import { extractGoStringsIndex } from './strings/goString';
 
@@ -78,6 +80,10 @@ export async function analyzeGoFile(
   onProgress('Membangun call graph & string xref Go…', 88);
   await ensureDisasmEngine();
 
+  onProgress('Mem-parse runtime types & signatures Go…', 82);
+  const goTypes = parseGoRuntimeTypes(elf, merged.symbols);
+  const goSignatures = buildGoFuncSignatures(merged.symbols, goTypes.structs);
+
   const xrefIdx = buildGoXrefAndCallGraph(
     elf,
     merged.symbols,
@@ -90,7 +96,7 @@ export async function analyzeGoFile(
     xrefByAddr.set(entry.addr, entry);
   }
 
-  const warnings = [...elf.warnings, ...pclntab.warnings];
+  const warnings = [...elf.warnings, ...pclntab.warnings, ...(goTypes.warning ? [goTypes.warning] : []), ...(goTypes.error ? [goTypes.error] : [])];
   const elapsedMs = Math.round(performance.now() - t0);
 
   const summary: GoAnalysisSummary = {
@@ -107,7 +113,9 @@ export async function analyzeGoFile(
     packages: merged.packages,
     sourceCounts: merged.sourceCounts,
     isHybrid: merged.isHybrid,
-    goTypesCount: 0,
+    goTypesCount: goTypes.structs.length,
+    goTypes,
+    goSignatures,
     callGraph: xrefIdx.callGraph,
     stringXrefGroups: xrefIdx.stringXrefGroups,
     elapsedMs,

@@ -18,6 +18,7 @@ import {
   type ImportResolver,
 } from './parsers/dynamicInfo';
 import { mergeNativeSymbols } from './parsers/nativeSymbols';
+import { extractRawStrings } from './parsers/rawStrings';
 import { buildNativeXrefAndCallGraph } from './parsers/nativeXref';
 import { disassembleAndAnnotateNativeFunction } from './disasm/nativeAnnotator';
 
@@ -82,6 +83,9 @@ export async function analyzeNativeFile(
     }
   }
 
+  onProgress('Mengekstrak raw string (GNU strings -n 4)…', 92);
+  const rawStrRes = extractRawStrings(elf);
+
   const xrefIdx = buildNativeXrefAndCallGraph(
     elf,
     merged.symbols,
@@ -114,7 +118,9 @@ export async function analyzeNativeFile(
     elapsedMs,
     warnings,
     disasmEngine: 'pending',
-    stringsCount: xrefIdx.stringXrefGroups.length,
+    stringsCount: rawStrRes.entries.length,
+    rawStrings: rawStrRes.entries,
+    rawStringsTotalFound: rawStrRes.totalFound,
   };
 
   nativeFiles.set(fileId, {

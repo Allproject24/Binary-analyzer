@@ -72,6 +72,57 @@ export interface GoPackageGroup {
   symbols: UnifiedSymbol[];
 }
 
+
+export interface GoStructField {
+  name: string;
+  typName: string;
+  typOffset: number;
+  offset: number;
+  tag: string;
+  jsonTag: string;
+  isStructRef: boolean;
+}
+
+export interface GoStructType {
+  name: string;
+  fullName: string;
+  pkgPath: string;
+  size: number;
+  typeOffset: number;
+  hasJsonTag: boolean;
+  fields: GoStructField[];
+}
+
+export interface GoTypesParseResult {
+  found: boolean;
+  structs: GoStructType[];
+  typelinkCount: number;
+  warning?: string;
+  error?: string;
+}
+
+export interface GoFuncSignatureParam {
+  name: string;
+  typ: string;
+}
+
+export interface GoFuncSignature {
+  func: string;
+  pkg: string;
+  addr: number;
+  argsSize: number;
+  params: GoFuncSignatureParam[];
+  returns: Array<{ typ: string }>;
+  relatedTypes: string[];
+}
+
+export interface GoConstantEntry {
+  value: string;
+  hex: string;
+  pc: number;
+  reg: string;
+}
+
 export interface GoAnalysisSummary extends BaseAnalysisSummary {
   mode: 'go';
   buildInfo: GoBuildInfo;
@@ -80,6 +131,8 @@ export interface GoAnalysisSummary extends BaseAnalysisSummary {
   sourceCounts: Record<SymbolSource, number>;
   isHybrid: boolean;
   goTypesCount: number;
+  goTypes: GoTypesParseResult;
+  goSignatures: GoFuncSignature[];
 }
 
 export interface GoActiveFileState {

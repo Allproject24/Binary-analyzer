@@ -2,6 +2,7 @@ import type { DisasmFunctionResult } from '../../core/types/elf';
 import { formatHex } from '../../core/ui/format';
 import { ZipWriter, csvEscape } from '../../core/zip/writer';
 import { RELOC_SECTION_NAMES, relocTypeName } from '../parsers/dynamicInfo';
+import { detectAlgorithmKeywords, detectHeaderVersionStrings } from '../parsers/rawStrings';
 import type { NativeAnalysisSummary } from '../types';
 
 function buildImportsCsv(summary: NativeAnalysisSummary): string {
@@ -171,6 +172,59 @@ function buildDisasmText(
   return lines.join('\n');
 }
 
+
+function buildRawStringsJson(summary: NativeAnalysisSummary) {
+  const list = summary.rawStrings;
+  return list.map((s, idx) => {
+    const before = [];
+    for (let i = Math.max(0, idx - 3); i < idx; i++) {
+      before.push({
+        addr: list[i].addr ? formatHex(list[i].addr) : null,
+        offset: formatHex(list[i].offset),
+        text: list[i].text,
+      });
+    }
+    const after = [];
+    for (let i = idx + 1; i <= Math.min(list.length - 1, idx + 3); i++) {
+      after.push({
+        addr: list[i].addr ? formatHex(list[i].addr) : null,
+        offset: formatHex(list[i].offset),
+        text: list[i].text,
+      });
+    }
+    return {
+      addr: s.addr ? formatHex(s.addr) : null,
+      offset: formatHex(s.offset),
+      length: s.length,
+      section: s.section,
+      count: s.count,
+      text: s.text,
+      before,
+      after,
+    };
+  });
+}
+
+function buildAlgorithmsJson(summary: NativeAnalysisSummary) {
+  const algorithms = detectAlgorithmKeywords(summary.rawStrings).map((a) => ({
+    name: a.name,
+    category: a.category,
+    count: a.count,
+    sampleOffset: formatHex(a.sampleOffset),
+    sampleAddr: a.sampleAddr ? formatHex(a.sampleAddr) : null,
+  }));
+  const headersAndVersions = detectHeaderVersionStrings(summary.rawStrings, 100).map((h) => ({
+    addr: h.addr ? formatHex(h.addr) : null,
+    offset: formatHex(h.offset),
+    text: h.text,
+  }));
+  return {
+    totalRawStrings: summary.rawStrings.length,
+    algorithms,
+    headersAndVersions,
+  };
+}
+
 export async function generateNativeExportZip(
   summary: NativeAnalysisSummary,
   disasms: DisasmFunctionResult[],
@@ -207,6 +261,8 @@ export async function generateNativeExportZip(
   zip.file('relocations.csv', buildRelocationsCsv(summary));
   zip.file('summary_extra.json', JSON.stringify(buildSummaryExtraJson(summary), null, 2));
   zip.file('disasm_resolved.md', buildDisasmMarkdown(summary, disasms));
+  zip.file('raw_strings.json', JSON.stringify(buildRawStringsJson(summary), null, 2));
+  zip.file('algorithms.json', JSON.stringify(buildAlgorithmsJson(summary), null, 2));
   zip.file('disasm_resolved.txt', buildDisasmText(summary, disasms));
 
   return zip.generateBlob();

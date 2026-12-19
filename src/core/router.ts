@@ -183,6 +183,7 @@ export class AppRouter {
       },
       getCrossFileResults: (query: string) => this.getCrossFileResults(query),
       getFileCount: () => this.tabs.size,
+      getRawBytes: (fileId: string) => this.tabs.get(fileId)?.rawBytes ?? null,
       jumpToFileSymbol: (fileId: string, addr: number) => {
         const target = this.tabs.get(fileId);
         if (!target) return;

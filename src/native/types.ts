@@ -1,3 +1,4 @@
+import type { RawStringEntry } from './parsers/rawStrings';
 import type {
   BaseAnalysisSummary,
   DisasmFunctionResult,
@@ -76,6 +77,8 @@ export interface NativeAnalysisSummary extends BaseAnalysisSummary {
   mode: 'native';
   dynamic: NativeDynamicInfo;
   sourceCounts: Record<NativeSymbolSource, number>;
+  rawStrings: RawStringEntry[];
+  rawStringsTotalFound: number;
 }
 
 export interface NativeActiveFileState {
@@ -88,6 +91,8 @@ export interface NativeActiveFileState {
   stringHits: IndexedStringHit[];
   filter: SearchFilterState;
 }
+
+export type FindInFileMode = 'text' | 'hex' | 'regex';
 
 export type NativeTab =
   | 'overview'

@@ -11,6 +11,7 @@ import {
   renderSymbolsFooter,
 } from '../../core/ui/components';
 import type { NativeActiveFileState } from '../types';
+import { detectAlgorithmKeywords, detectHeaderVersionStrings } from '../parsers/rawStrings';
 
 
 export type ImportCategoryId = 'crypto' | 'json' | 'file_io' | 'memory';
@@ -109,6 +110,10 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
   else if (d.neededTagCount > 0 && !d.dynstrResolved) libSummaryParts.push('Library: tidak dapat dibaca (.dynstr gagal resolve)');
   if (detectedCats.length > 0) libSummaryParts.push(`kategori import: ${detectedCats.map((c) => c.label).join(', ')}`);
   const libSummaryText = libSummaryParts.join('; ');
+  const detectedAlgos = detectAlgorithmKeywords(summary.rawStrings);
+  const detectedAlgosText = detectedAlgos.map((a) => `${a.name} (${a.category})`).join(', ');
+  const detectedHeaders = detectHeaderVersionStrings(summary.rawStrings, 15);
+  const detectedHeadersText = detectedHeaders.map((h) => h.text).join(' · ');
 
   const sourceItems = [
     { key: 'dynsym', label: 'dynsym', count: sourceCounts.dynsym, cls: 'badge-dyn' },
@@ -216,6 +221,22 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
               ? `<div class="kv-row kv-row-col">
                   <span class="kv-k">Ringkasan Library &amp; Kategori</span>
                   <span class="kv-v mono break-word tiny">${escapeHtml(libSummaryText)}</span>
+                </div>`
+              : ''
+          }
+          ${
+            detectedAlgosText
+              ? `<div class="kv-row kv-row-col">
+                  <span class="kv-k">String algoritma terdeteksi</span>
+                  <span class="kv-v mono break-word tiny">${escapeHtml(detectedAlgosText)}</span>
+                </div>`
+              : ''
+          }
+          ${
+            detectedHeadersText
+              ? `<div class="kv-row kv-row-col">
+                  <span class="kv-k">Header / versi terdeteksi</span>
+                  <span class="kv-v mono break-word tiny">${escapeHtml(detectedHeadersText)}</span>
                 </div>`
               : ''
           }
@@ -512,6 +533,20 @@ export function renderNativeExportView(
               <div>
                 <div class="check-name mono">summary_extra.json</div>
                 <div class="muted tiny">Ringkasan dinamis: SONAME, DT_NEEDED, NDK, PLT stub count</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">raw_strings.json</div>
+                <div class="muted tiny">${formatNumber(summary.rawStrings.length)} raw string (GNU <code>strings -n 4</code>) + 3 tetangga sebelum/sesudah</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">algorithms.json</div>
+                <div class="muted tiny">Keyword algoritma (Cipher/KDF/Hash/Asym) &amp; header/versi terdeteksi</div>
               </div>
             </div>
             <div class="check-item">

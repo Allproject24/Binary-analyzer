@@ -2,6 +2,7 @@ import type { DisasmFunctionResult, StringXref, UnifiedSymbol } from '../../core
 import { formatHex } from '../../core/ui/format';
 import { ZipWriter, csvEscape } from '../../core/zip/writer';
 import type { GoAnalysisSummary, GoPackageGroup } from '../types';
+import { extractGoConstants64 } from '../disasm/goConstants';
 
 function sanitizePkgFileBase(pkgName: string): string {
   const clean = pkgName
@@ -348,6 +349,46 @@ function buildDisasmText(
   return lines.join('\n');
 }
 
+
+function buildTypesJson(summary: GoAnalysisSummary) {
+  return summary.goTypes.structs.map((st) => ({
+    name: st.fullName,
+    pkgPath: st.pkgPath,
+    size: st.size,
+    fields: st.fields.map((f) => ({
+      name: f.name,
+      typ: f.typName,
+      offset: f.offset,
+      tag: f.tag,
+      jsonTag: f.jsonTag,
+    })),
+  }));
+}
+
+function buildSignaturesJson(summary: GoAnalysisSummary) {
+  return summary.goSignatures.map((sig) => ({
+    func: sig.func,
+    pkg: sig.pkg,
+    params: sig.params,
+    returns: sig.returns,
+  }));
+}
+
+function buildConstantsJson(disasms: DisasmFunctionResult[]) {
+  const out: Record<string, Array<{ value: string; hex: string; pc: string }>> = {};
+  for (const fn of disasms) {
+    const consts = extractGoConstants64(fn.instructions);
+    if (consts.length > 0) {
+      out[fn.symbolName] = consts.map((c) => ({
+        value: c.value,
+        hex: c.hex,
+        pc: formatHex(c.pc),
+      }));
+    }
+  }
+  return out;
+}
+
 export async function generateGoExportZip(
   summary: GoAnalysisSummary,
   disasms: DisasmFunctionResult[],
@@ -391,6 +432,9 @@ export async function generateGoExportZip(
   zip.file('symbols.csv', buildSymbolsCsv(summary));
   zip.file('callgraph.json', JSON.stringify(callGraphJson, null, 2));
   zip.file('packages.json', JSON.stringify(packagesJson, null, 2));
+  zip.file('types.json', JSON.stringify(buildTypesJson(summary), null, 2));
+  zip.file('signatures.json', JSON.stringify(buildSignaturesJson(summary), null, 2));
+  zip.file('constants.json', JSON.stringify(buildConstantsJson(disasms), null, 2));
   zip.file('strings_xref.json', JSON.stringify(stringsXrefFull, null, 2));
   zip.file('disasm_resolved.md', buildDisasmMarkdown(summary, disasms));
   zip.file('disasm_resolved.txt', buildDisasmText(summary, disasms));

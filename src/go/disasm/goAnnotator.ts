@@ -3,6 +3,7 @@ import type { ParsedElfFile } from '../../core/elf';
 import { disassembleAndAnnotateBase } from '../../core/disasm/annotatorBase';
 import { SymbolResolver } from '../../core/disasm/symbolResolver';
 import { resolveGoDataAtVaddr } from '../strings/goString';
+import { extractGoConstants64 } from './goConstants';
 
 /**
  * Go-specific ARM64 annotator:
@@ -10,7 +11,7 @@ import { resolveGoDataAtVaddr } from '../strings/goString';
  * - Resolves BL to Go functions as pkg.FuncName.
  * - For hybrid cgo binaries, labels PLT targets with `[native]`.
  */
-export function disassembleAndAnnotateGoFunction(
+export async function disassembleAndAnnotateGoFunction(
   fileId: string,
   elf: ParsedElfFile,
   symbol: UnifiedSymbol,
@@ -20,7 +21,7 @@ export function disassembleAndAnnotateGoFunction(
   knownCallees: CallGraphRef[] = [],
   resolverIn?: SymbolResolver,
 ): Promise<DisasmFunctionResult> {
-  return disassembleAndAnnotateBase(
+  const res = await disassembleAndAnnotateBase(
     fileId,
     elf,
     symbol,
@@ -41,4 +42,16 @@ export function disassembleAndAnnotateGoFunction(
     knownCallees,
     resolverIn,
   );
+  const consts = extractGoConstants64(res.instructions);
+  if (consts.length > 0) {
+    const byPc = new Map<number, (typeof consts)[number]>();
+    for (const c of consts) byPc.set(c.pc, c);
+    for (const insn of res.instructions) {
+      const hit = byPc.get(insn.address);
+      if (hit && !insn.annotation) {
+        insn.annotation = `= ${hit.hex} (${hit.value})`;
+      }
+    }
+  }
+  return res;
 }

@@ -547,6 +547,27 @@ export function renderGoExportView(
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
+                <div class="check-name mono">types.json</div>
+                <div class="muted tiny">${formatNumber(summary.goTypes.structs.length)} struct runtime Go + field, offset &amp; jsonTag</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">signatures.json</div>
+                <div class="muted tiny">${formatNumber(summary.goSignatures.length)} signature fungsi &amp; receiver struct</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">constants.json</div>
+                <div class="muted tiny">Konstanta 64-bit dari urutan MOVZ/MOVK per fungsi</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
                 <div class="check-name mono">disasm_resolved.md / .txt &amp; skeleton/</div>
                 <div class="muted tiny">Disassembly ARM64 teranotasi, <code>go.mod</code>, <code>.go</code>, <code>_arm64.s</code></div>
               </div>

@@ -4,7 +4,7 @@ import type {
   UnifiedSymbol,
 } from '../../core/types/elf';
 import type { WorkerResponse } from '../../core/types/worker';
-import { formatNumber } from '../../core/ui/format';
+import { escapeHtml, formatHex, formatNumber } from '../../core/ui/format';
 import {
   createSymbolRowElement,
   getSymbolDisplayData,
@@ -16,7 +16,9 @@ import {
   type TabBarItem,
 } from '../../core/ui/components';
 import { triggerDownloadBlob } from '../../core/zip/writer';
-import type { GoActiveFileState, GoAnalysisSummary, GoTab } from '../types';
+import type { GoActiveFileState, GoAnalysisSummary, GoStructType, GoTab } from '../types';
+import { extractGoConstants64 } from '../disasm/goConstants';
+import { renderGoStructDetailView, renderGoTypesListView } from './typesView';
 import { generateGoExportZip } from '../export/goZip';
 import {
   buildGoModeBadge,
@@ -28,7 +30,6 @@ import {
   renderGoPackagesView,
   renderGoStringsView,
   renderGoSymbolsShell,
-  renderGoTypesView,
 } from './renderers';
 
 const BATCH_SIZE = 60;
@@ -98,12 +99,18 @@ export class GoApp {
   private isStringsLoading = false;
   private stringsQuery = '';
   private pkgFilter = '';
+  private typeQuery = '';
+  private typePkgFilter = '';
+  private activeStructAddr: number | null = null;
+  private readonly structsByAddr = new Map<number, GoStructType>();
+  private readonly structsByName = new Map<string, GoStructType>();
   private symbolizeInput = '';
   private symbolizeHits: SymbolizeHit[] = [];
   private symbolizeSearched = false;
   private loadMoreObserver: IntersectionObserver | null = null;
   private searchTimer: number | undefined;
   private pkgTimer: number | undefined;
+  private typeTimer: number | undefined;
 
   constructor(
     fileId: string,
@@ -122,6 +129,10 @@ export class GoApp {
       stringHits: [],
       filter: { query: '', pkg: '', source: '', crossFile: false },
     };
+    for (const st of summary.goTypes.structs) {
+      this.structsByAddr.set(st.typeOffset, st);
+      this.structsByName.set(st.fullName, st);
+    }
   }
 
   getBadgeLabel(): string {
@@ -157,7 +168,7 @@ export class GoApp {
       );
     }
     if (this.activeTab === 'types') {
-      return renderGoTypesView();
+      return renderGoTypesListView(this.file.summary.goTypes, this.typeQuery, this.typePkgFilter);
     }
     if (this.activeTab === 'strings') {
       return renderGoStringsView(
@@ -178,13 +189,69 @@ export class GoApp {
   }
 
   renderDetail(): string {
+    if (this.activeStructAddr !== null) {
+      const st = this.structsByAddr.get(this.activeStructAddr);
+      if (st) return renderGoStructDetailView(st, this.structsByAddr);
+    }
     if (!this.detailOpen) return '';
-    return renderDetailView(
+    let html = renderDetailView(
       this.file.lastDisasm,
       this.isDisasmLoading,
       this.detailHint,
       'gopclntab',
     );
+    const dis = this.file.lastDisasm;
+    if (dis && !this.isDisasmLoading) {
+      const sig = this.file.summary.goSignatures.find((s) => s.addr === dis.symbolAddress);
+      const relatedButtons = (sig?.relatedTypes ?? [])
+        .map((name) => {
+          const st = this.structsByName.get(name);
+          if (!st) return '';
+          return `<button type="button" class="xref-fn-btn" data-action="open-struct" data-type-addr="${st.typeOffset}">
+            <span class="mono truncate">${escapeHtml(st.fullName)}</span>
+            <span class="mono muted tiny">${st.fields.length} field →</span>
+          </button>`;
+        })
+        .filter(Boolean)
+        .join('');
+      const relatedHtml = relatedButtons
+        ? `<section class="section go-extra-block"><div class="section-heading">Struct terkait</div><div class="card card-pad-sm"><div class="xref-refs">${relatedButtons}</div></div></section>`
+        : '';
+
+      const consts = extractGoConstants64(dis.instructions);
+      const constsHtml =
+        consts.length > 0
+          ? `<section class="section go-extra-block">
+              <details class="card call-block">
+                <summary class="call-block-summary"><span>Konstanta 64-bit MOVZ/MOVK (${consts.length})</span></summary>
+                <div class="call-block-body">
+                  ${consts
+                    .map(
+                      (c) => `<div class="mod-row">
+                        <span class="mono tiny">${escapeHtml(c.reg)} · ${formatHex(c.pc)}</span>
+                        <span class="mono tiny">${escapeHtml(c.hex)} (${escapeHtml(c.value)})</span>
+                      </div>`,
+                    )
+                    .join('')}
+                </div>
+              </details>
+            </section>`
+          : '';
+
+      const marker = '</div>
+    </div>
+  `;';
+      if (relatedHtml || constsHtml) {
+        html = html.replace('</div></div>', '</div></div>');
+        const idx = html.lastIndexOf('</div>
+    </div>');
+        if (idx >= 0) {
+          html = `${html.slice(0, idx)}${relatedHtml}${constsHtml}${html.slice(idx)}`;
+        }
+      }
+      void marker;
+    }
+    return html;
   }
 
   afterRender(): void {
@@ -204,6 +271,7 @@ export class GoApp {
 
   closeDetail(): void {
     this.detailOpen = false;
+    this.activeStructAddr = null;
   }
 
   async openFunctionDetail(addr: number): Promise<void> {
@@ -247,11 +315,35 @@ export class GoApp {
 
   handleAction(action: string, el: HTMLElement): boolean {
     switch (action) {
+      case 'open-struct': {
+        const typeAddr = Number(el.dataset.typeAddr);
+        if (Number.isFinite(typeAddr) && this.structsByAddr.has(typeAddr)) {
+          this.activeStructAddr = typeAddr;
+          this.host.renderAll();
+        }
+        return true;
+      }
+      case 'close-struct-detail': {
+        this.activeStructAddr = null;
+        this.host.renderAll();
+        return true;
+      }
+      case 'chip-type-pkg': {
+        this.typePkgFilter = el.dataset.pkg ?? '';
+        this.host.renderAll();
+        return true;
+      }
+      case 'clear-type-search': {
+        this.typeQuery = '';
+        this.host.renderAll();
+        return true;
+      }
       case 'nav-tab': {
         const tab = el.dataset.tab as GoTab | undefined;
         if (tab) {
           this.activeTab = tab;
           this.detailOpen = false;
+          this.activeStructAddr = null;
           this.host.renderAll();
           const scroller = document.getElementById('main-scroll');
           if (scroller) scroller.scrollTop = 0;
@@ -390,6 +482,14 @@ export class GoApp {
       this.searchTimer = window.setTimeout(() => {
         this.refreshSymbolsListOnly();
       }, 120);
+      return true;
+    }
+    if (target.id === 'type-search-input') {
+      this.typeQuery = target.value;
+      window.clearTimeout(this.typeTimer);
+      this.typeTimer = window.setTimeout(() => {
+        this.host.renderAll();
+      }, 160);
       return true;
     }
     if (target.id === 'pkg-search-input') {
