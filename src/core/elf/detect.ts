@@ -1,9 +1,13 @@
-import type { AnalysisMode } from '../types/elf';
 import { parseElfBuffer, safeToNumber } from './index';
 
 // Go 1.20+ uses 0xfffffff1, Go 1.18-1.19 uses 0xfffffff0
 const MAGIC_GO120 = 0xfffffff1;
 const MAGIC_GO118 = 0xfffffff0;
+
+export interface ElfValidationInfo {
+  isGo: boolean;
+  hasGopclntab: boolean;
+}
 
 function hasPlausibleGopclntabHeader(
   bytes: Uint8Array,
@@ -30,11 +34,13 @@ function hasPlausibleGopclntabHeader(
 }
 
 /**
- * Lightweight ELF64 auto-detection for the router:
- * Checks whether a valid .gopclntab header with nfunc > 0 exists
- * (via section header first, then bounded magic scan).
+ * Validasi ringan file ELF64 saat upload untuk memeriksa keberadaan .gopclntab.
+ * Hanya dipakai untuk validasi kesesuaian file dengan mode yang sudah dipilih user,
+ * bukan untuk memilih aplikasi secara otomatis.
  */
-export async function detectAnalysisMode(buffer: ArrayBuffer): Promise<AnalysisMode> {
+export async function inspectElfForValidation(
+  buffer: ArrayBuffer,
+): Promise<ElfValidationInfo> {
   const elf = await parseElfBuffer(buffer, 'pending');
   const { bytes, view, header, sectionByName } = elf;
   const le = header.littleEndian;
@@ -42,7 +48,7 @@ export async function detectAnalysisMode(buffer: ArrayBuffer): Promise<AnalysisM
   const pclntabSec = sectionByName.get('.gopclntab');
   if (pclntabSec && pclntabSec.size >= 64 && pclntabSec.offset + 64 <= bytes.length) {
     if (hasPlausibleGopclntabHeader(bytes, view, pclntabSec.offset, le)) {
-      return 'go';
+      return { isGo: true, hasGopclntab: true };
     }
   }
 
@@ -51,10 +57,10 @@ export async function detectAnalysisMode(buffer: ArrayBuffer): Promise<AnalysisM
     const val = view.getUint32(off, le);
     if (val === MAGIC_GO120 || val === MAGIC_GO118) {
       if (hasPlausibleGopclntabHeader(bytes, view, off, le)) {
-        return 'go';
+        return { isGo: true, hasGopclntab: true };
       }
     }
   }
 
-  return 'native';
+  return { isGo: false, hasGopclntab: false };
 }

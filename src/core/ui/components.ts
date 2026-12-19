@@ -1,4 +1,5 @@
 import type {
+  AnalysisMode,
   CrossFileSearchResult,
   DisasmFunctionResult,
   SymbolizeHit,
@@ -66,24 +67,97 @@ export function renderSearchInput(opts: {
   `;
 }
 
-export function renderFileDropHero(): string {
+export function renderHomeModePicker(): string {
   return `
-    <div class="empty-hero">
-      <div class="hero-icon mono">ELF64</div>
-      <h1>ELF ARM64 Analyzer</h1>
-      <p class="muted small">Analisis biner <code>arm64-v8a</code> (Go maupun native <code>.so</code>) langsung di browser. 100% lokal, tanpa upload.</p>
-      <label class="btn btn-primary btn-h44 file-btn">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
-        Pilih Berkas ELF
-        <input type="file" multiple hidden />
-      </label>
+    <div class="home-screen">
+      <div class="home-header">
+        <div class="hero-icon mono">ELF64</div>
+        <h1>ELF ARM64 Analyzer</h1>
+        <p class="muted small">Pilih mode analisis sebelum membuka berkas. 100% lokal di browser, tanpa upload.</p>
+      </div>
+
+      <div class="mode-card-grid">
+        <button type="button" class="mode-card mode-card-go" data-action="choose-mode" data-mode="go">
+          <div class="mode-card-tag mono">MODE GO</div>
+          <div class="mode-card-title">Rekonstruksi Protokol Go</div>
+          <p class="mode-card-desc">Untuk biner Go (dnstt/SlowDNS, dll). Baca .gopclntab, file:line, paket Go, string, call flow.</p>
+          <div class="mode-card-cta">Pilih Mode Go →</div>
+        </button>
+
+        <button type="button" class="mode-card mode-card-native" data-action="choose-mode" data-mode="native">
+          <div class="mode-card-tag mono">MODE NATIVE</div>
+          <div class="mode-card-title">Analisis .so Native</div>
+          <p class="mode-card-desc">Untuk library native C/C++ (NDK, .ast/.ehi handler, dll). Baca impor/ekspor, PLT/GOT, relokasi, symtab.</p>
+          <div class="mode-card-cta">Pilih Mode Native →</div>
+        </button>
+      </div>
+
       <div class="hero-meta">
         <span class="meta-pill">Offline PWA</span>
-        <span class="meta-pill">Auto-detect Go / Native</span>
+        <span class="meta-pill">Mode terkunci per sesi</span>
         <span class="meta-pill">Multi-file</span>
       </div>
     </div>
   `;
+}
+
+export function renderModeBadgeReadOnly(mode: AnalysisMode, label?: string): string {
+  const cls = mode === 'go' ? 'mode-badge-readonly mode-badge-go' : 'mode-badge-readonly mode-badge-native';
+  const text = label ?? (mode === 'go' ? 'Mode Go' : 'Mode Native');
+  return `<span class="${cls}" aria-label="Mode aktif: ${escapeHtml(text)}">${escapeHtml(text)}</span>`;
+}
+
+export function renderModeUploadView(mode: AnalysisMode): string {
+  const isGo = mode === 'go';
+  const title = isGo ? 'Rekonstruksi Protokol Go' : 'Analisis .so Native';
+  const desc = isGo
+    ? 'Unggah biner Go arm64-v8a (.so / ELF64) yang memiliki .gopclntab. File dapat dipilih lebih dari satu dalam mode ini.'
+    : 'Unggah library native C/C++ arm64-v8a (.so / ELF64) untuk analisis dynsym, symtab, PLT/GOT, dan relokasi.';
+  const btnCls = isGo ? 'btn btn-primary btn-h44 file-btn' : 'btn btn-native btn-h44 file-btn';
+
+  return `
+    <div class="empty-hero upload-screen">
+      <div class="${isGo ? 'hero-icon hero-icon-go' : 'hero-icon hero-icon-native'} mono">${isGo ? 'GO' : 'NAT'}</div>
+      <h1>${title}</h1>
+      <p class="muted small">${desc}</p>
+      <div class="upload-actions">
+        <label class="${btnCls}">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          Pilih Berkas
+          <input type="file" multiple hidden />
+        </label>
+        <button type="button" class="btn btn-secondary btn-h44" data-action="back-home">Kembali</button>
+      </div>
+      <div class="hero-meta">
+        <span class="meta-pill">${isGo ? 'Memerlukan .gopclntab' : 'Mendukung .so stripped & unstripped'}</span>
+        <span class="meta-pill">Drag &amp; drop didukung</span>
+      </div>
+    </div>
+  `;
+}
+
+export interface ValidationBannerState {
+  kind: 'error' | 'info';
+  message: string;
+  actionLabel?: string;
+  actionId?: string;
+}
+
+export function renderValidationBanner(banner: ValidationBannerState): string {
+  const cls = banner.kind === 'error' ? 'alert alert-error validation-banner' : 'alert alert-info validation-banner';
+  const btnHtml =
+    banner.actionLabel && banner.actionId
+      ? `<button type="button" class="btn btn-sm ${banner.kind === 'error' ? 'btn-native' : 'btn-primary'}" data-action="${escapeHtml(banner.actionId)}">${escapeHtml(banner.actionLabel)}</button>`
+      : '';
+  return `<div class="${cls}">
+    <div class="validation-banner-body">
+      <span>${escapeHtml(banner.message)}</span>
+      <div class="validation-banner-actions">
+        ${btnHtml}
+        <button type="button" class="btn-link" data-action="dismiss-validation">Tutup</button>
+      </div>
+    </div>
+  </div>`;
 }
 
 export function renderProgressBanner(text: string, pct: number): string {

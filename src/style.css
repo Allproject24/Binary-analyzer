@@ -1443,3 +1443,187 @@ html, body, #app { touch-action: pan-x pan-y; }
   color: #fdba74;
   margin-left: 4px;
 }
+
+/* Home 3-screen flow: 2 mode picker cards, read-only badge, validation banners */
+.home-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  padding: 28px 16px 40px;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.home-header {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.mode-card-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  width: 100%;
+}
+
+@media (min-width: 600px) {
+  .mode-card-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.mode-card {
+  appearance: none;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 20px 18px;
+  border-radius: 16px;
+  border: 1.5px solid transparent;
+  cursor: pointer;
+  color: inherit;
+  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.mode-card:active {
+  transform: scale(0.985);
+}
+
+.mode-card-go {
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+.mode-card-go:hover {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.8);
+}
+
+.mode-card-native {
+  background: rgba(249, 115, 22, 0.12);
+  border-color: rgba(249, 115, 22, 0.45);
+}
+
+.mode-card-native:hover {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(251, 146, 60, 0.8);
+}
+
+.mode-card-tag {
+  display: inline-block;
+  align-self: flex-start;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+
+.mode-card-go .mode-card-tag {
+  background: rgba(59, 130, 246, 0.25);
+  color: #93c5fd;
+}
+
+.mode-card-native .mode-card-tag {
+  background: rgba(249, 115, 22, 0.25);
+  color: #fdba74;
+}
+
+.mode-card-title {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.mode-card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  opacity: 0.85;
+  flex: 1 1 auto;
+}
+
+.mode-card-cta {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.mode-card-go .mode-card-cta {
+  color: #93c5fd;
+}
+
+.mode-card-native .mode-card-cta {
+  color: #fdba74;
+}
+
+.mode-badge-readonly {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+
+.hero-icon-go {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.55);
+  color: #93c5fd;
+}
+
+.hero-icon-native {
+  background: rgba(249, 115, 22, 0.2);
+  border-color: rgba(249, 115, 22, 0.55);
+  color: #fdba74;
+}
+
+.upload-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.btn-native {
+  background: #ea580c;
+  color: #ffffff;
+  border: 1px solid rgba(251, 146, 60, 0.5);
+}
+
+.btn-native:hover {
+  background: #f97316;
+}
+
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 12px;
+  min-height: 32px;
+}
+
+.topbar-back-btn {
+  flex: 0 0 auto;
+}
+
+.validation-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.validation-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}

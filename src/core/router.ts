@@ -1,11 +1,15 @@
 import type { AnalysisMode, CrossFileSearchResult } from './types/elf';
 import type { WorkerRequest, WorkerResponse } from './types/worker';
-import { detectAnalysisMode } from './elf/detect';
+import { inspectElfForValidation } from './elf/detect';
 import { escapeHtml, formatBytes } from './ui/format';
 import {
   renderErrorAlert,
-  renderFileDropHero,
+  renderHomeModePicker,
+  renderModeBadgeReadOnly,
+  renderModeUploadView,
   renderProgressBanner,
+  renderValidationBanner,
+  type ValidationBannerState,
 } from './ui/components';
 import { GoApp } from '../go/ui/GoApp';
 import type { GoAnalysisSummary } from '../go/types';
@@ -22,14 +26,20 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+type RouterScreen = 'home' | 'upload' | 'result';
 type MountedApp = GoApp | NativeApp;
 
 interface TabSession {
   fileId: string;
   fileName: string;
-  mode: AnalysisMode;
   app: MountedApp;
   rawBytes: ArrayBuffer;
+}
+
+interface PendingCrossModeFile {
+  fileName: string;
+  rawBytes: ArrayBuffer;
+  targetMode: AnalysisMode;
 }
 
 export class AppRouter {
@@ -37,11 +47,15 @@ export class AppRouter {
   private readonly worker: Worker;
   private readonly waiters = new Map<string, PendingWaiter>();
   private readonly tabs = new Map<string, TabSession>();
+  private screen: RouterScreen = 'home';
+  private selectedMode: AnalysisMode | null = null;
   private activeFileId: string | null = null;
   private progressText = '';
   private progressPct = 0;
   private isBusy = false;
   private errorBanner: string | null = null;
+  private validationBanner: ValidationBannerState | null = null;
+  private pendingCrossMode: PendingCrossModeFile | null = null;
   private reqCounter = 0;
   private isOnline = navigator.onLine;
   private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
@@ -207,7 +221,45 @@ export class AppRouter {
     return results;
   }
 
-  private async runPipelineForTab(
+  private clearAllTabs(): void {
+    const mode = this.selectedMode;
+    for (const tab of this.tabs.values()) {
+      tab.app.disconnectObserver();
+      if (mode) {
+        this.worker.postMessage({
+          type: 'UNLOAD_FILE',
+          mode,
+          requestId: this.nextReqId(),
+          fileId: tab.fileId,
+        } satisfies WorkerRequest);
+      }
+    }
+    this.tabs.clear();
+    this.activeFileId = null;
+  }
+
+  private selectModeFromHome(mode: AnalysisMode): void {
+    this.clearAllTabs();
+    this.selectedMode = mode;
+    this.screen = 'upload';
+    this.errorBanner = null;
+    this.validationBanner = null;
+    this.pendingCrossMode = null;
+    this.render();
+  }
+
+  private goBackToHome(): void {
+    this.clearAllTabs();
+    this.selectedMode = null;
+    this.screen = 'home';
+    this.errorBanner = null;
+    this.validationBanner = null;
+    this.pendingCrossMode = null;
+    this.isBusy = false;
+    this.render();
+  }
+
+  private async runPipelineForLockedMode(
     fileId: string,
     fileName: string,
     mode: AnalysisMode,
@@ -236,78 +288,102 @@ export class AppRouter {
     return new NativeApp(fileId, fileName, res.summary as NativeAnalysisSummary, host);
   }
 
-  private async handleFiles(fileList: File[]): Promise<void> {
-    this.errorBanner = null;
-    for (const file of fileList) {
-      this.isBusy = true;
-      this.progressPct = 5;
-      this.progressText = `Mendeteksi tipe ELF ${file.name} (${formatBytes(file.size)})…`;
-      this.render();
-
-      try {
-        const rawBytes = await file.arrayBuffer();
-        const mode = await detectAnalysisMode(rawBytes);
-        const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-        const app = await this.runPipelineForTab(fileId, file.name, mode, rawBytes);
-        this.tabs.set(fileId, { fileId, fileName: file.name, mode, app, rawBytes });
-        this.activeFileId = fileId;
-      } catch (err) {
-        this.errorBanner = `Gagal menganalisis "${file.name}": ${err instanceof Error ? err.message : String(err)}`;
-      } finally {
-        this.isBusy = false;
-        this.render();
-      }
-    }
-  }
-
-  private async switchActiveMode(): Promise<void> {
-    const session = this.getActiveSession();
-    if (!session || this.isBusy) return;
-
-    const oldMode = session.mode;
-    const nextMode: AnalysisMode = oldMode === 'go' ? 'native' : 'go';
-
-    this.errorBanner = null;
+  private async processSingleBuffer(
+    fileName: string,
+    rawBytes: ArrayBuffer,
+    mode: AnalysisMode,
+  ): Promise<void> {
     this.isBusy = true;
     this.progressPct = 5;
-    this.progressText = `Beralih ke mode ${nextMode.toUpperCase()} untuk ${session.fileName}…`;
+    this.progressText = `Memvalidasi ${fileName} (${formatBytes(rawBytes.byteLength)})…`;
     this.render();
 
     try {
-      session.app.disconnectObserver();
-      this.worker.postMessage({
-        type: 'UNLOAD_FILE',
-        mode: oldMode,
-        requestId: this.nextReqId(),
-        fileId: session.fileId,
-      } satisfies WorkerRequest);
+      const check = await inspectElfForValidation(rawBytes);
 
-      const newApp = await this.runPipelineForTab(
-        session.fileId,
-        session.fileName,
-        nextMode,
-        session.rawBytes,
-      );
-      session.mode = nextMode;
-      session.app = newApp;
+      if (mode === 'go' && !check.hasGopclntab) {
+        this.pendingCrossMode = {
+          fileName,
+          rawBytes,
+          targetMode: 'native',
+        };
+        this.validationBanner = {
+          kind: 'error',
+          message:
+            'File ini tidak memiliki .gopclntab — bukan biner Go. Gunakan Mode Native.',
+          actionLabel: 'Pindah ke Mode Native',
+          actionId: 'open-pending-mode',
+        };
+        return;
+      }
+
+      if (mode === 'native' && check.isGo) {
+        this.pendingCrossMode = {
+          fileName,
+          rawBytes,
+          targetMode: 'go',
+        };
+        this.validationBanner = {
+          kind: 'info',
+          message:
+            'File ini terdeteksi biner Go. Mode Native tetap bisa menganalisis bagian linker/simbol native-nya (PLT/GOT/dynsym). Untuk protokol Go, gunakan Mode Go.',
+          actionLabel: 'Buka di Mode Go',
+          actionId: 'open-pending-mode',
+        };
+      }
+
+      const fileId = `f_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const app = await this.runPipelineForLockedMode(fileId, fileName, mode, rawBytes);
+      this.tabs.set(fileId, { fileId, fileName, app, rawBytes });
+      this.activeFileId = fileId;
+      this.screen = 'result';
     } catch (err) {
-      this.errorBanner = `Gagal beralih ke mode ${nextMode.toUpperCase()}: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorBanner = `Gagal menganalisis "${fileName}": ${err instanceof Error ? err.message : String(err)}`;
     } finally {
       this.isBusy = false;
       this.render();
     }
   }
 
+  private async handleFiles(fileList: File[]): Promise<void> {
+    if (!this.selectedMode) return;
+    this.errorBanner = null;
+    this.validationBanner = null;
+    this.pendingCrossMode = null;
+
+    for (const file of fileList) {
+      const rawBytes = await file.arrayBuffer();
+      await this.processSingleBuffer(file.name, rawBytes, this.selectedMode);
+    }
+  }
+
+  private async openPendingInTargetMode(): Promise<void> {
+    const pending = this.pendingCrossMode;
+    if (!pending || this.isBusy) return;
+
+    this.clearAllTabs();
+    this.selectedMode = pending.targetMode;
+    this.screen = 'upload';
+    this.errorBanner = null;
+    this.validationBanner = null;
+    this.pendingCrossMode = null;
+
+    await this.processSingleBuffer(
+      pending.fileName,
+      pending.rawBytes,
+      this.selectedMode,
+    );
+  }
+
   private closeFile(fileId: string): void {
     const session = this.tabs.get(fileId);
-    if (!session) return;
+    if (!session || !this.selectedMode) return;
     session.app.disconnectObserver();
     this.tabs.delete(fileId);
 
     this.worker.postMessage({
       type: 'UNLOAD_FILE',
-      mode: session.mode,
+      mode: this.selectedMode,
       requestId: this.nextReqId(),
       fileId,
     } satisfies WorkerRequest);
@@ -315,6 +391,9 @@ export class AppRouter {
     if (this.activeFileId === fileId) {
       const next = this.tabs.keys().next().value as string | undefined;
       this.activeFileId = next ?? null;
+    }
+    if (this.tabs.size === 0) {
+      this.screen = 'upload';
     }
     this.render();
   }
@@ -335,6 +414,27 @@ export class AppRouter {
       if (!actionEl) return;
       const action = actionEl.dataset.action ?? '';
 
+      if (action === 'choose-mode') {
+        const mode = actionEl.dataset.mode as AnalysisMode | undefined;
+        if (mode === 'go' || mode === 'native') {
+          this.selectModeFromHome(mode);
+        }
+        return;
+      }
+      if (action === 'back-home') {
+        this.goBackToHome();
+        return;
+      }
+      if (action === 'open-pending-mode') {
+        void this.openPendingInTargetMode();
+        return;
+      }
+      if (action === 'dismiss-validation') {
+        this.validationBanner = null;
+        this.pendingCrossMode = null;
+        this.render();
+        return;
+      }
       if (action === 'select-file') {
         const fid = actionEl.dataset.fileId;
         if (fid && this.tabs.has(fid)) {
@@ -342,10 +442,6 @@ export class AppRouter {
           this.tabs.get(fid)?.app.closeDetail();
           this.render();
         }
-        return;
-      }
-      if (action === 'switch-mode') {
-        void this.switchActiveMode();
         return;
       }
       if (action === 'dismiss-error') {
@@ -394,6 +490,7 @@ export class AppRouter {
 
   private bindGlobalDrop(): void {
     window.addEventListener('dragover', (e) => {
+      if (!this.selectedMode) return;
       e.preventDefault();
       this.root.classList.add('drag-over');
     });
@@ -403,6 +500,7 @@ export class AppRouter {
       }
     });
     window.addEventListener('drop', (e) => {
+      if (!this.selectedMode) return;
       e.preventDefault();
       this.root.classList.remove('drag-over');
       if (e.dataTransfer?.files?.length) {
@@ -417,35 +515,66 @@ export class AppRouter {
     }
 
     const session = this.getActiveSession();
+    const mode = this.selectedMode;
 
-    const tabsHtml = Array.from(this.tabs.values())
-      .map(
-        (t) => `<div class="file-chip${t.fileId === this.activeFileId ? ' active' : ''}" data-action="select-file" data-file-id="${escapeHtml(t.fileId)}">
-          <span class="file-chip-mode ${t.mode === 'go' ? 'chip-go' : 'chip-native'}">${t.mode === 'go' ? 'GO' : 'NAT'}</span>
-          <span class="file-chip-name mono">${escapeHtml(t.fileName)}</span>
-          <button type="button" class="file-chip-close" data-action="close-file" data-file-id="${escapeHtml(t.fileId)}" aria-label="Tutup ${escapeHtml(t.fileName)}">×</button>
-        </div>`,
-      )
-      .join('');
+    const tabsHtml =
+      this.screen === 'result'
+        ? Array.from(this.tabs.values())
+            .map(
+              (t) => `<div class="file-chip${t.fileId === this.activeFileId ? ' active' : ''}" data-action="select-file" data-file-id="${escapeHtml(t.fileId)}">
+                <span class="file-chip-name mono">${escapeHtml(t.fileName)}</span>
+                <button type="button" class="file-chip-close" data-action="close-file" data-file-id="${escapeHtml(t.fileId)}" aria-label="Tutup ${escapeHtml(t.fileName)}">×</button>
+              </div>`,
+            )
+            .join('')
+        : '';
 
-    const modeBadgeHtml = session
-      ? `<button type="button" class="${session.app.getBadgeClass()}" data-action="switch-mode" title="Tap untuk beralih ke aplikasi ${session.mode === 'go' ? 'Native' : 'Go'}">${escapeHtml(session.app.getBadgeLabel())}</button>`
-      : '';
+    let modeBarHtml = '';
+    if (mode && this.screen === 'upload') {
+      modeBarHtml = `<div class="mode-bar">${renderModeBadgeReadOnly(mode)}</div>`;
+    } else if (mode && this.screen === 'result' && session) {
+      modeBarHtml = `<div class="mode-bar">${renderModeBadgeReadOnly(mode, session.app.getBadgeLabel())}</div>`;
+    }
 
     const progressHtml = this.isBusy ? renderProgressBanner(this.progressText, this.progressPct) : '';
+    const validationHtml = this.validationBanner ? renderValidationBanner(this.validationBanner) : '';
     const errorHtml = this.errorBanner ? renderErrorAlert(this.errorBanner) : '';
-    const bodyHtml = session
-      ? session.app.renderBody(this.isBusy, this.progressText, this.progressPct)
-      : renderFileDropHero();
-    const bottomNavHtml = session ? session.app.renderBottomNav() : '';
-    const detailHtml = session ? session.app.renderDetail() : '';
+
+    let bodyHtml = '';
+    if (this.screen === 'home' || !mode) {
+      bodyHtml = renderHomeModePicker();
+    } else if (this.screen === 'upload' || !session) {
+      bodyHtml = renderModeUploadView(mode);
+    } else {
+      bodyHtml = session.app.renderBody(this.isBusy, this.progressText, this.progressPct);
+    }
+
+    const bottomNavHtml = this.screen === 'result' && session ? session.app.renderBottomNav() : '';
+    const detailHtml = this.screen === 'result' && session ? session.app.renderDetail() : '';
     const statusText = `${this.isOnline ? 'Offline siap' : 'Offline'}${session ? ` · ${session.fileName}` : ''}`;
+
+    const topbarLeft =
+      mode
+        ? `<button type="button" class="back-btn topbar-back-btn" data-action="back-home" aria-label="Kembali ke pilihan mode" title="Kembali ke pilihan mode">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>`
+        : `<div class="app-badge mono">ELF</div>`;
+
+    const addBtnHtml =
+      mode
+        ? `<label class="btn ${mode === 'go' ? 'btn-primary' : 'btn-native'} btn-topbar file-btn" aria-label="Tambah berkas">
+            + File
+            <input type="file" multiple hidden />
+          </label>`
+        : '';
 
     this.root.innerHTML = `
       <div class="app-shell">
         <header class="topbar">
           <div class="topbar-left">
-            <div class="app-badge mono">ELF</div>
+            ${topbarLeft}
             <div class="topbar-titles">
               <div class="app-title">ARM64 Analyzer</div>
               <div class="app-subtitle truncate">
@@ -460,16 +589,14 @@ export class AppRouter {
                 ? `<button type="button" class="btn btn-ghost btn-topbar" data-action="install-pwa">Pasang</button>`
                 : ''
             }
-            <label class="btn btn-primary btn-topbar file-btn" aria-label="Tambah berkas ELF">
-              + ELF
-              <input type="file" multiple hidden />
-            </label>
+            ${addBtnHtml}
           </div>
         </header>
 
-        ${modeBadgeHtml ? `<div class="mode-bar">${modeBadgeHtml}<span class="mode-switch-hint muted tiny">Tap badge untuk switch mode</span></div>` : ''}
+        ${modeBarHtml}
         ${tabsHtml ? `<div class="file-strip" role="tablist" aria-label="Berkas terbuka">${tabsHtml}</div>` : ''}
         ${progressHtml}
+        ${validationHtml}
         ${errorHtml}
 
         <main id="main-scroll" class="main-scroll">
@@ -481,6 +608,8 @@ export class AppRouter {
       </div>
     `;
 
-    session?.app.afterRender();
+    if (this.screen === 'result') {
+      session?.app.afterRender();
+    }
   }
 }

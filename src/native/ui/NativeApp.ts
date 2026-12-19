@@ -78,6 +78,7 @@ const NATIVE_TABS: TabBarItem[] = [
 ];
 
 export class NativeApp {
+  readonly mode = 'native' as const;
   readonly file: NativeActiveFileState;
   private activeTab: NativeTab = 'overview';
   private detailOpen = false;
@@ -116,7 +117,7 @@ export class NativeApp {
   }
 
   getBadgeClass(): string {
-    return 'mode-badge mode-badge-native';
+    return 'mode-badge-readonly mode-badge-native';
   }
 
   renderBottomNav(): string {

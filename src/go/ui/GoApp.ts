@@ -87,6 +87,7 @@ const GO_TABS: TabBarItem[] = [
 ];
 
 export class GoApp {
+  readonly mode = 'go' as const;
   readonly file: GoActiveFileState;
   private activeTab: GoTab = 'overview';
   private detailOpen = false;
@@ -128,7 +129,7 @@ export class GoApp {
   }
 
   getBadgeClass(): string {
-    return 'mode-badge mode-badge-go';
+    return 'mode-badge-readonly mode-badge-go';
   }
 
   renderBottomNav(): string {
