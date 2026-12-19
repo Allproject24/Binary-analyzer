@@ -274,8 +274,7 @@ export class NativeApp {
       const consts = extractNativeConstants64(this.file.lastDisasm.instructions);
       if (consts.length > 0) {
         const panel = renderNativeConstantsPanel(consts);
-        const marker = '</div>
-    </div>';
+        const marker = '</div>\n    </div>';
         const idx = baseHtml.lastIndexOf(marker);
         if (idx >= 0) {
           return baseHtml.slice(0, idx) + panel + baseHtml.slice(idx);
