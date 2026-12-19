@@ -717,6 +717,8 @@ function buildStartHereMd(
   headerItems: ReturnType<typeof buildHeadersVersionsPayload>,
   tocEntries: Array<{ file: string; desc: string }>,
   cryptoMdFiles: string[],
+  headerMdFiles: string[],
+  dataMdFiles: string[],
 ): string {
   const f = analysis.file;
   const topAlgos = algoPayload.detected.slice(0, 10);
@@ -730,6 +732,11 @@ function buildStartHereMd(
     .slice(0, 10);
 
   const cryptoMdRef = cryptoMdFiles.length > 0 ? cryptoMdFiles.join(', ') : '06_strings_crypto.md';
+  const headerMdRef = headerMdFiles.length > 0 ? headerMdFiles.join(', ') : '06_strings_header.md';
+  const dataMdListLines = (dataMdFiles.length > 0 ? dataMdFiles : ['10_data_symbols.md']).map(
+    (fn, i) => `  ${i + 1}. \`${fn}\``,
+  );
+  const dataJsonIdx = (dataMdFiles.length > 0 ? dataMdFiles.length : 1) + 1;
 
   const lines: string[] = [
     `# START HERE — ${f.name ?? 'ELF Native Analysis'}`,
@@ -758,6 +765,55 @@ function buildStartHereMd(
   lines.push(
     `- **Warnings**: ${analysis.warnings.length} diagnostic (lihat \`09_warnings.md\`)`,
     '',
+    '## Urutan Baca (sesuai tujuan)',
+    '',
+    'Tujuan: **MENYUSUN SCRIPT (`encoder.py` / `decoder.py`) dari binary:**',
+    '  1. `09_warnings.md`              (cek diagnostic dulu)',
+    '  2. `03_headers_versions.md/.json` (kerangka format & versi)',
+    '  3. `02_algorithms.md/.json`       (kategori cipher/kdf/hash/asym)',
+    `  4. \`${headerMdRef}\` / \`06_strings_header.json\` (konteks byte window di sekitar header)`,
+    `  5. \`${cryptoMdRef}\` / \`06_strings_crypto.json\` (konteks byte window di sekitar string crypto)`,
+    '  6. `07_functions_crypto.md`       (fungsi mana yang memakai crypto)',
+    '  7. `99_disasm_resolved.md`        (buka hanya fungsi dari langkah 6)',
+    '',
+    'Tujuan: **MEMAHAMI ALGORITMA SAJA (cepat):**',
+    '  1. `02_algorithms.md`',
+    '  2. `03_headers_versions.md`',
+    `  3. \`${cryptoMdRef}\``,
+    '',
+    'Tujuan: **AUDIT KUALITAS PARSER / DIAGNOSTIC:**',
+    '  1. `09_warnings.md`',
+    '  2. `_meta.json` (counts + howToFind)',
+    '',
+    'Tujuan: **MENCARI SIMBOL DATA (typeinfo/vtable/konstanta C++):**',
+    ...dataMdListLines,
+    `  ${dataJsonIdx}. \`10_data_symbols.json\``,
+    '',
+    '## Peta Struktur ZIP',
+    '',
+    '```text',
+    '00_START_HERE.md, _meta.json      -> orientasi (baca dulu)',
+    '01_file_identity.*                -> identitas file',
+    '02_algorithms.*                   -> algoritma terdeteksi',
+    '03_headers_versions.*             -> header/versi/format',
+    '04_imports.*                      -> impor per kategori',
+    '05_exports.*                      -> ekspor library',
+    `${`${cryptoMdRef}, 06_strings_crypto.json`.padEnd(34)}-> string crypto + byte window`,
+    `${`${headerMdRef}, 06_strings_header.json`.padEnd(34)}-> string header + byte window`,
+    '06_strings_other.md               -> sampel string lain',
+    '07_functions_priority.md          -> top fungsi (ref terbanyak)',
+    '07_functions_crypto.md            -> fungsi memakai crypto',
+    '07_functions_imports.md           -> fungsi memanggil impor',
+    '07_functions.json                 -> data fungsi lengkap (cap 2000)',
+    '08_relocations.*                  -> relokasi',
+    '09_warnings.md                    -> semua diagnostic',
+    `${`${(dataMdFiles.length > 0 ? dataMdFiles : ['10_data_symbols.md']).join(', ')}, 10_data_symbols.json`.padEnd(34)}-> simbol DATA non-fungsi`,
+    '99_disasm_resolved.*              -> disasm lengkap (big file, selektif)',
+    '99_raw_strings.json               -> semua raw string (big file)',
+    '99_analysis_master.json           -> master legacy (big file)',
+    '99_summary_extra.json             -> metadata dinamis/relokasi (legacy)',
+    '```',
+    '',
     '## 3. Cara Baca ZIP Ini (TOC)',
     '',
     '| File | Deskripsi |',
@@ -784,7 +840,7 @@ function buildStartHereMd(
     '| Fungsi yang memanggil import penting | `07_functions_imports.md` |',
     '| Relokasi | `08_relocations.md` / `08_relocations.json` / `08_relocations.csv` |',
     '| Peringatan .dynstr / DATA skip / INVALID_FUNC | `09_warnings.md` |',
-    '| Simbol DATA (typeinfo/vtable/konstanta) | `10_data_symbols.md` / `10_data_symbols.json` |',
+    `| Simbol DATA (typeinfo/vtable/konstanta) | \`${(dataMdFiles.length > 0 ? dataMdFiles : ['10_data_symbols.md']).join(', ')}\` / \`10_data_symbols.json\` |`,
     '| Disasm lengkap (big file) | `99_disasm_resolved.md` / `99_disasm_resolved.txt` |',
     '| Semua string mentah (big file) | `99_raw_strings.json` |',
     '',
@@ -906,7 +962,17 @@ export async function generateNativeExportZip(
 
   // Now build 00_START_HERE.md & _meta.json
   const cryptoMdNames = cryptoMdFiles.map((f) => f.fileName);
-  const startHereMd = buildStartHereMd(analysis, algoPayload, headerItems, tocEntries, cryptoMdNames);
+  const headerMdNames = headerMdFiles.map((f) => f.fileName);
+  const dataMdNames = dataMdFiles.map((f) => f.fileName);
+  const startHereMd = buildStartHereMd(
+    analysis,
+    algoPayload,
+    headerItems,
+    tocEntries,
+    cryptoMdNames,
+    headerMdNames,
+    dataMdNames,
+  );
   zip.file('00_START_HERE.md', startHereMd);
 
   const meta = {
@@ -961,6 +1027,27 @@ export async function generateNativeExportZip(
       disasm: '99_disasm_resolved.md',
       rawStrings: '99_raw_strings.json',
       masterAnalysis: '99_analysis_master.json',
+    },
+    readingOrder: {
+      buildEncoder: [
+        '09_warnings.md',
+        '03_headers_versions.md',
+        '02_algorithms.md',
+        ...(headerMdNames.length > 0 ? headerMdNames : ['06_strings_header.md']),
+        ...(cryptoMdNames.length > 0 ? cryptoMdNames : ['06_strings_crypto.md']),
+        '07_functions_crypto.md',
+        '99_disasm_resolved.md',
+      ],
+      quickAlgo: [
+        '02_algorithms.md',
+        '03_headers_versions.md',
+        ...(cryptoMdNames.length > 0 ? cryptoMdNames : ['06_strings_crypto.md']),
+      ],
+      auditParser: ['09_warnings.md', '_meta.json'],
+      dataSymbols: [
+        ...(dataMdNames.length > 0 ? dataMdNames : ['10_data_symbols.md']),
+        '10_data_symbols.json',
+      ],
     },
     agentHints:
       'Mulai dari 00_START_HERE.md lalu cek 02_algorithms.md dan 07_functions_crypto.md untuk memetakan algoritma & fungsi inti. Gunakan 06_strings_crypto.md/.json untuk byte context sekitar string (16B before, 64B from addr, 32B after) dan 09_warnings.md untuk diagnostic .dynstr/clamp. Hindari membaca file 99_* penuh kecuali memang butuh disassembly atau seluruh raw strings.',
