@@ -12,6 +12,8 @@ import {
 } from '../../core/ui/components';
 import type { ImportEntry, NativeActiveFileState } from '../types';
 import { bytesToHexPreview } from '../parsers/symbolClassifier';
+import type { NativeConstantEntry } from '../disasm/nativeConstants';
+import { summarizeFlowOverview } from '../export/flowAnalyzer';
 import { detectAlgorithmKeywords, detectHeaderVersionStrings } from '../parsers/rawStrings';
 
 
@@ -115,6 +117,7 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
   const detectedAlgosText = detectedAlgos.map((a) => `${a.name} (${a.category})`).join(', ');
   const detectedHeaders = detectHeaderVersionStrings(summary.rawStrings, 15);
   const detectedHeadersText = detectedHeaders.map((h) => h.text).join(' · ');
+  const flowOverview = summarizeFlowOverview(summary);
 
   const sourceItems = [
     { key: 'dynsym', label: 'dynsym', count: sourceCounts.dynsym, cls: 'badge-dyn' },
@@ -167,6 +170,10 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
           <div class="stat-value">${formatBytes(header.fileSize)}</div>
           <div class="stat-sub">${summary.elapsedMs} ms parse · ${formatNumber(callGraph.edgeCount)} edge</div>
         </div>
+      </div>
+
+      <div class="card card-pad-sm">
+        <div class="muted tiny">Alur terdeteksi: <strong class="mono">${formatNumber(flowOverview.familyCount)}</strong> famili, <strong class="mono">${formatNumber(flowOverview.relevantFuncCount)}</strong> fungsi relevan</div>
       </div>
 
       <section class="section">
@@ -581,6 +588,13 @@ export function renderNativeExportView(
       ],
     },
     {
+      title: 'ALUR & DRAF SPESIFIKASI',
+      items: [
+        { name: '11_crypto_flow.md / .json', desc: 'Rekonstruksi alur data/kripto, urutan fungsi, impor, konstanta, offset, peran hipotesis', size: '~8–64 KB' },
+        { name: '12_format_spec.md / .json', desc: 'Draf spesifikasi format otomatis (perlu verifikasi): langkah, field, parameter', size: '~4–24 KB' },
+      ],
+    },
+    {
       title: 'BESAR / RAW',
       items: [
         { name: '99_disasm_resolved.md / .txt', desc: 'Disassembly ARM64 native teranotasi lengkap', size: `~${formatBytes(Math.max(4096, Math.max(1, cachedCount) * 1500))}` },
@@ -843,6 +857,32 @@ export function renderNativeImportDetail(imp: ImportEntry): string {
             <span class="kv-v mono">${formatNumber(imp.symbolIndex)}</span>
           </div>
         </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderNativeConstantsPanel(constants: NativeConstantEntry[]): string {
+  if (constants.length === 0) return '';
+  const rows = constants
+    .slice(0, 60)
+    .map(
+      (c) => `<tr>
+        <td class="mono">${formatHex(c.pc)}</td>
+        <td class="mono">${escapeHtml(c.reg)}</td>
+        <td class="mono">${escapeHtml(c.hex)}</td>
+        <td class="mono">${escapeHtml(c.value)}</td>
+      </tr>`,
+    )
+    .join('');
+  return `
+    <div class="native-const-panel card card-pad-sm stack-8">
+      <div class="section-heading">Konstanta 64-bit (MOVZ/MOVK) <span class="badge-green-sm">${constants.length}</span></div>
+      <div class="dyn-scroll">
+        <table class="dyn-table">
+          <thead><tr><th>PC</th><th>Reg</th><th>Hex</th><th>Desimal</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
       </div>
     </div>
   `;

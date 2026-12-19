@@ -25,7 +25,9 @@ import type {
   NativeTab,
 } from '../types';
 import { generateNativeExportZip } from '../export/nativeZip';
-import { parseHexPattern, searchBytesInBuffer } from '../parsers/rawStrings';
+import { detectHeaderVersionStrings, parseHexPattern, searchBytesInBuffer } from '../parsers/rawStrings';
+import { extractNativeConstants64 } from '../disasm/nativeConstants';
+import { CRYPTO_STRING_RE, classifyImportCategory } from '../export/mappedReport';
 import {
   renderFindInFileDetail,
   renderFindInFileView,
@@ -34,6 +36,7 @@ import {
 } from './findInFileView';
 import {
   buildNativeModeBadge,
+  renderNativeConstantsPanel,
   renderNativeDataDetail,
   renderNativeExportView,
   renderNativeImportDetail,
@@ -261,12 +264,26 @@ export class NativeApp {
         this.dataDetailSym.kind === 'INVALID_FUNC',
       );
     }
-    return renderDetailView(
+    const baseHtml = renderDetailView(
       this.file.lastDisasm,
       this.isDisasmLoading,
       this.detailHint,
       'dynsym',
     );
+    if (!this.isDisasmLoading && this.file.lastDisasm && this.file.lastDisasm.instructions.length > 0) {
+      const consts = extractNativeConstants64(this.file.lastDisasm.instructions);
+      if (consts.length > 0) {
+        const panel = renderNativeConstantsPanel(consts);
+        const marker = '</div>
+    </div>';
+        const idx = baseHtml.lastIndexOf(marker);
+        if (idx >= 0) {
+          return baseHtml.slice(0, idx) + panel + baseHtml.slice(idx);
+        }
+        return baseHtml + panel;
+      }
+    }
+    return baseHtml;
   }
 
   afterRender(): void {
@@ -1002,46 +1019,143 @@ export class NativeApp {
     this.setupInfiniteScroll();
   }
 
+  private getRelevantFuncAddresses(maxFuncs = 200): {
+    addresses: number[];
+    totalCandidates: number;
+    capped: boolean;
+  } {
+    const validFuncs = this.file.summary.symbols.filter((s) => s.kind === 'FUNC');
+    const validFuncSet = new Set(validFuncs.map((s) => s.address));
+
+    // Kumpulkan alamat string kategori crypto dan header/versi
+    const targetStrAddrs = new Set<number>();
+    for (const s of this.file.summary.rawStrings) {
+      if (s.addr > 0 && CRYPTO_STRING_RE.test(s.text)) targetStrAddrs.add(s.addr);
+    }
+    for (const h of detectHeaderVersionStrings(this.file.summary.rawStrings, 100)) {
+      if (h.addr > 0) targetStrAddrs.add(h.addr);
+    }
+
+    // Kumpulkan alamat PLT/GOT impor kategori crypto
+    const cryptoImportAddrs = new Set<number>();
+    for (const imp of this.file.summary.dynamic.imports) {
+      if (classifyImportCategory(imp.name) === 'crypto') {
+        if (imp.pltAddr > 0) cryptoImportAddrs.add(imp.pltAddr);
+        if (imp.gotAddr > 0) cryptoImportAddrs.add(imp.gotAddr);
+      }
+    }
+
+    const chosen = new Set<number>();
+    // 1. Fungsi yang sudah ada di cache (FUNC valid)
+    for (const addr of this.file.disasmCache.keys()) {
+      if (validFuncSet.has(addr)) chosen.add(addr);
+    }
+    // 2. Fungsi yang mereferensi string crypto atau header/versi
+    for (const entry of this.file.summary.stringXrefGroups) {
+      if (!targetStrAddrs.has(entry.addr)) continue;
+      for (const fn of entry.functions) {
+        if (validFuncSet.has(fn.addr)) chosen.add(fn.addr);
+      }
+    }
+    // 3. Fungsi yang memanggil impor kripto (PLT/GOT)
+    for (const [fromStr, targets] of Object.entries(this.file.summary.callGraph.callees)) {
+      const fromAddr = Number(fromStr);
+      if (!validFuncSet.has(fromAddr)) continue;
+      if (targets.some((t) => cryptoImportAddrs.has(t))) chosen.add(fromAddr);
+    }
+    // 4. Top prioritas (refStrings + callees + callers)
+    const refCounts = new Map<number, number>();
+    for (const entry of this.file.summary.stringXrefGroups) {
+      for (const fn of entry.functions) {
+        refCounts.set(fn.addr, (refCounts.get(fn.addr) ?? 0) + 1);
+      }
+    }
+    const ranked = [...validFuncs].sort((a, b) => {
+      const sa =
+        (refCounts.get(a.address) ?? 0) * 3 +
+        (this.file.summary.callGraph.callees[a.address]?.length ?? 0) +
+        (this.file.summary.callGraph.callers[a.address]?.length ?? 0);
+      const sb =
+        (refCounts.get(b.address) ?? 0) * 3 +
+        (this.file.summary.callGraph.callees[b.address]?.length ?? 0) +
+        (this.file.summary.callGraph.callers[b.address]?.length ?? 0);
+      return sb - sa || b.size - a.size;
+    });
+    for (const s of ranked.slice(0, maxFuncs)) {
+      if (chosen.size >= maxFuncs) break;
+      chosen.add(s.address);
+    }
+
+    const totalCandidates = chosen.size;
+    const addresses = Array.from(chosen).slice(0, maxFuncs);
+    return {
+      addresses,
+      totalCandidates,
+      capped: totalCandidates > maxFuncs,
+    };
+  }
+
   private async handleExportNativeZip(): Promise<void> {
-    this.host.setBusy(true, 'Menyiapkan disassembly native batch…', 10);
+    const MAX_AUTO_FUNCS = 200;
+    const MAX_TOTAL_INSNS = 24000;
+    this.host.setBusy(true, 'Mengidentifikasi fungsi relevan untuk auto-disasm…', 10);
     try {
-      const validFuncAddrs = new Set(
+      const extraWarnings: string[] = [];
+      const plan = this.getRelevantFuncAddresses(MAX_AUTO_FUNCS);
+      const pendingAddrs = plan.addresses.filter((a) => !this.file.disasmCache.has(a));
+
+      if (plan.capped) {
+        extraWarnings.push(
+          `Auto-disasm dibatasi ke ${MAX_AUTO_FUNCS} fungsi relevan dari ${plan.totalCandidates} kandidat.`,
+        );
+      }
+
+      if (pendingAddrs.length > 0) {
+        this.host.updateProgress(
+          `Auto-disasm ${pendingAddrs.length} fungsi relevan…`,
+          25,
+        );
+        const res = await this.host.sendWorker({
+          type: 'DISASM_BATCH',
+          mode: 'native',
+          requestId: this.host.nextReqId(),
+          fileId: this.file.fileId,
+          addresses: pendingAddrs,
+          maxInstructionsPerFunc: 220,
+          maxTotalInstructions: MAX_TOTAL_INSNS,
+        });
+        if (res.type === 'DISASM_BATCH_DONE') {
+          for (const item of res.results) {
+            if (item.instructions.length > 0) {
+              this.file.disasmCache.set(item.symbolAddress, item);
+              this.file.summary.disasmEngine = item.engine;
+            }
+          }
+          if (res.results.length < pendingAddrs.length) {
+            extraWarnings.push(
+              `Auto-disasm parsial: ${res.results.length}/${pendingAddrs.length} fungsi selesai (batas ${MAX_TOTAL_INSNS} instruksi tercapai).`,
+            );
+          }
+        }
+      }
+
+      const validFuncSet = new Set(
         this.file.summary.symbols.filter((s) => s.kind === 'FUNC').map((s) => s.address),
       );
-      const addrSet = new Set<number>();
-      for (const addr of this.file.disasmCache.keys()) {
-        if (validFuncAddrs.has(addr)) addrSet.add(addr);
-      }
-      for (const s of this.file.summary.symbols) {
-        if (addrSet.size >= 100) break;
-        if (s.kind === 'FUNC' && (s.source === 'dynsym' || s.source === 'symtab') && s.size >= 16) {
-          addrSet.add(s.address);
-        }
-      }
-      if (addrSet.size === 0) {
-        for (const s of this.file.summary.symbols) {
-          if (addrSet.size >= 60) break;
-          if (s.kind === 'FUNC') addrSet.add(s.address);
-        }
-      }
+      const allValidDisasms = Array.from(this.file.disasmCache.values()).filter((d) =>
+        validFuncSet.has(d.symbolAddress),
+      );
 
-      const res = await this.host.sendWorker({
-        type: 'DISASM_BATCH',
-        mode: 'native',
-        requestId: this.host.nextReqId(),
-        fileId: this.file.fileId,
-        addresses: Array.from(addrSet),
-        maxInstructionsPerFunc: 200,
-        maxTotalInstructions: 16000,
-      });
-
-      if (res.type === 'DISASM_BATCH_DONE') {
-        this.host.updateProgress('Mengompresi nativeZip…', 95);
-        const rawBuf = this.host.getRawBytes(this.file.fileId);
-        const blob = await generateNativeExportZip(this.file.summary, res.results, rawBuf ? new Uint8Array(rawBuf) : null);
-        const safeBase = this.file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
-        triggerDownloadBlob(blob, `${safeBase}_native_analysis.zip`);
-      }
+      this.host.updateProgress('Membangun laporan alur, spesifikasi & mengompresi ZIP…', 92);
+      const rawBuf = this.host.getRawBytes(this.file.fileId);
+      const blob = await generateNativeExportZip(
+        this.file.summary,
+        allValidDisasms,
+        rawBuf ? new Uint8Array(rawBuf) : null,
+        extraWarnings,
+      );
+      const safeBase = this.file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      triggerDownloadBlob(blob, `${safeBase}_native_analysis.zip`);
     } catch (err) {
       this.host.setError(`Ekspor nativeZip gagal: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

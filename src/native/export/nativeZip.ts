@@ -10,6 +10,12 @@ import {
   type MappedAnalysisJson,
   type MappedStringItem,
 } from './mappedReport';
+import {
+  buildCryptoFlowAnalysis,
+  buildFormatSpecAnalysis,
+  buildSplitCryptoFlowMdFiles,
+  buildSplitFormatSpecMdFiles,
+} from './flowAnalyzer';
 import type { NativeAnalysisSummary } from '../types';
 
 const MAX_MD_LINES_PER_SPLIT = 500;
@@ -719,6 +725,8 @@ function buildStartHereMd(
   cryptoMdFiles: string[],
   headerMdFiles: string[],
   dataMdFiles: string[],
+  flowMdFiles: string[],
+  specMdFiles: string[],
 ): string {
   const f = analysis.file;
   const topAlgos = algoPayload.detected.slice(0, 10);
@@ -737,6 +745,12 @@ function buildStartHereMd(
     (fn, i) => `  ${i + 1}. \`${fn}\``,
   );
   const dataJsonIdx = (dataMdFiles.length > 0 ? dataMdFiles.length : 1) + 1;
+  const flowMdRef = (flowMdFiles.length > 0 ? flowMdFiles : ['11_crypto_flow.md']).join(', ');
+  const specMdRef = (specMdFiles.length > 0 ? specMdFiles : ['12_format_spec.md']).join(', ');
+  const mapRow = (left: string, desc: string): string => {
+    const padded = left.length >= 34 ? `${left} ` : left.padEnd(34, ' ');
+    return `${padded}-> ${desc}`;
+  };
 
   const lines: string[] = [
     `# START HERE — ${f.name ?? 'ELF Native Analysis'}`,
@@ -776,6 +790,10 @@ function buildStartHereMd(
     '  6. `07_functions_crypto.md`       (fungsi mana yang memakai crypto)',
     '  7. `99_disasm_resolved.md`        (buka hanya fungsi dari langkah 6)',
     '',
+    'Tujuan: **MEMAHAMI ALUR & DRAF SPESIFIKASI (otomatis):**',
+    `  1. \`${flowMdRef}\` / \`11_crypto_flow.json\` (klaster famili, urutan fungsi, impor, konstanta, offset, peran hipotesis)`,
+    `  2. \`${specMdRef}\` / \`12_format_spec.json\` (draf spesifikasi format & urutan langkah kriptografi)`,
+    '',
     'Tujuan: **MEMAHAMI ALGORITMA SAJA (cepat):**',
     '  1. `02_algorithms.md`',
     '  2. `03_headers_versions.md`',
@@ -798,8 +816,8 @@ function buildStartHereMd(
     '03_headers_versions.*             -> header/versi/format',
     '04_imports.*                      -> impor per kategori',
     '05_exports.*                      -> ekspor library',
-    `${`${cryptoMdRef}, 06_strings_crypto.json`.padEnd(34)}-> string crypto + byte window`,
-    `${`${headerMdRef}, 06_strings_header.json`.padEnd(34)}-> string header + byte window`,
+    mapRow(`${cryptoMdRef}, 06_strings_crypto.json`, 'string crypto + byte window'),
+    mapRow(`${headerMdRef}, 06_strings_header.json`, 'string header + byte window'),
     '06_strings_other.md               -> sampel string lain',
     '07_functions_priority.md          -> top fungsi (ref terbanyak)',
     '07_functions_crypto.md            -> fungsi memakai crypto',
@@ -807,7 +825,9 @@ function buildStartHereMd(
     '07_functions.json                 -> data fungsi lengkap (cap 2000)',
     '08_relocations.*                  -> relokasi',
     '09_warnings.md                    -> semua diagnostic',
-    `${`${(dataMdFiles.length > 0 ? dataMdFiles : ['10_data_symbols.md']).join(', ')}, 10_data_symbols.json`.padEnd(34)}-> simbol DATA non-fungsi`,
+    mapRow(`${(dataMdFiles.length > 0 ? dataMdFiles : ['10_data_symbols.md']).join(', ')}, 10_data_symbols.json`, 'simbol DATA non-fungsi'),
+    mapRow(`${flowMdRef}, 11_crypto_flow.json`, 'rekonstruksi alur data/kripto & offset'),
+    mapRow(`${specMdRef}, 12_format_spec.json`, 'draf spesifikasi format otomatis'),
     '99_disasm_resolved.*              -> disasm lengkap (big file, selektif)',
     '99_raw_strings.json               -> semua raw string (big file)',
     '99_analysis_master.json           -> master legacy (big file)',
@@ -841,6 +861,8 @@ function buildStartHereMd(
     '| Relokasi | `08_relocations.md` / `08_relocations.json` / `08_relocations.csv` |',
     '| Peringatan .dynstr / DATA skip / INVALID_FUNC | `09_warnings.md` |',
     `| Simbol DATA (typeinfo/vtable/konstanta) | \`${(dataMdFiles.length > 0 ? dataMdFiles : ['10_data_symbols.md']).join(', ')}\` / \`10_data_symbols.json\` |`,
+    `| Alur kripto/data, offset, peran hipotesis | \`${flowMdRef}\` / \`11_crypto_flow.json\` |`,
+    `| Draf spesifikasi format otomatis | \`${specMdRef}\` / \`12_format_spec.json\` |`,
     '| Disasm lengkap (big file) | `99_disasm_resolved.md` / `99_disasm_resolved.txt` |',
     '| Semua string mentah (big file) | `99_raw_strings.json` |',
     '',
@@ -853,6 +875,7 @@ export async function generateNativeExportZip(
   summary: NativeAnalysisSummary,
   disasms: DisasmFunctionResult[],
   rawBytes: Uint8Array | null = null,
+  extraWarnings: string[] = [],
 ): Promise<Blob> {
   const zip = new ZipWriter();
   const generatedAt = new Date().toISOString();
@@ -861,8 +884,19 @@ export async function generateNativeExportZip(
     summary.symbols.filter((s) => !s.kind || s.kind === 'FUNC').map((s) => s.address),
   );
   const validDisasms = disasms.filter((d) => validFuncAddrSet.has(d.symbolAddress));
+  const disasmByAddr = new Map<number, DisasmFunctionResult>();
+  for (const d of validDisasms) disasmByAddr.set(d.symbolAddress, d);
 
-  const analysis = buildMappedAnalysis(summary, rawBytes);
+  const analysis = buildMappedAnalysis(summary, rawBytes, disasmByAddr);
+  if (extraWarnings.length > 0) {
+    for (const w of extraWarnings) {
+      if (w && !analysis.warnings.includes(w)) analysis.warnings.push(w);
+    }
+  }
+  const flow = buildCryptoFlowAnalysis(summary, analysis, validDisasms);
+  const spec = buildFormatSpecAnalysis(flow);
+  const flowMdFiles = buildSplitCryptoFlowMdFiles(flow);
+  const specMdFiles = buildSplitFormatSpecMdFiles(spec);
   const dataSymbolsList = analysis.dataSymbols ?? [];
   const dataMdFiles = buildSplitDataSymbolsMdFiles(dataSymbolsList);
   const algoPayload = buildAlgorithmsPayload(summary, analysis);
@@ -953,6 +987,18 @@ export async function generateNativeExportZip(
   }
   addEntry('10_data_symbols.json', 'Daftar simbol DATA lengkap (name, demangledHint, elfType, section, addr, offset, size, preview).', JSON.stringify(dataSymbolsList, null, 2));
 
+  // 11 Crypto / Data Flow Reconstruction
+  for (const part of flowMdFiles) {
+    addEntry(part.fileName, 'Rekonstruksi alur data/kripto: famili, fungsi, impor, konstanta, offset, peran hipotesis.', part.content);
+  }
+  addEntry('11_crypto_flow.json', 'Struktur JSON alur data/kripto (families, functions, imports, constants, offsetAccesses, inferredRoles).', JSON.stringify(flow, null, 2));
+
+  // 12 Draft Format Specification
+  for (const part of specMdFiles) {
+    addEntry(part.fileName, 'Draf spesifikasi format otomatis (perlu verifikasi): langkah, field, parameter.', part.content);
+  }
+  addEntry('12_format_spec.json', 'Struktur JSON draf spesifikasi format otomatis.', JSON.stringify(spec, null, 2));
+
   // 99 Big / legacy files
   addEntry('99_disasm_resolved.md', 'Disassembly ARM64 native teranotasi lengkap — hanya FUNC valid (big file).', buildDisasmMarkdown(summary, validDisasms));
   addEntry('99_disasm_resolved.txt', 'Disassembly ARM64 native plain text — hanya FUNC valid (big file).', buildDisasmText(summary, validDisasms));
@@ -964,6 +1010,8 @@ export async function generateNativeExportZip(
   const cryptoMdNames = cryptoMdFiles.map((f) => f.fileName);
   const headerMdNames = headerMdFiles.map((f) => f.fileName);
   const dataMdNames = dataMdFiles.map((f) => f.fileName);
+  const flowMdNames = flowMdFiles.map((f) => f.fileName);
+  const specMdNames = specMdFiles.map((f) => f.fileName);
   const startHereMd = buildStartHereMd(
     analysis,
     algoPayload,
@@ -972,6 +1020,8 @@ export async function generateNativeExportZip(
     cryptoMdNames,
     headerMdNames,
     dataMdNames,
+    flowMdNames,
+    specMdNames,
   );
   zip.file('00_START_HERE.md', startHereMd);
 
@@ -998,6 +1048,10 @@ export async function generateNativeExportZip(
       functionsCrypto: fnCrypto.count,
       functionsPriority: Math.min(TOP_PRIORITY_FUNCTIONS, analysis.functions.length),
       relocations: summary.dynamic.relocCount,
+      flowFamilies: flow.summary.familyCount,
+      flowRelevantFunctions: flow.summary.relevantFunctions,
+      flowDisassembledRelevant: flow.summary.disassembledRelevant,
+      flowConstants: flow.summary.constantsCount,
       warnings: analysis.warnings.length,
     },
     quickFacts: {
@@ -1024,6 +1078,10 @@ export async function generateNativeExportZip(
       warnings: '09_warnings.md',
       dataSymbols: dataMdFiles[0]?.fileName ?? '10_data_symbols.md',
       dataSymbolsJson: '10_data_symbols.json',
+      cryptoFlow: flowMdNames[0] ?? '11_crypto_flow.md',
+      cryptoFlowJson: '11_crypto_flow.json',
+      formatSpec: specMdNames[0] ?? '12_format_spec.md',
+      formatSpecJson: '12_format_spec.json',
       disasm: '99_disasm_resolved.md',
       rawStrings: '99_raw_strings.json',
       masterAnalysis: '99_analysis_master.json',
@@ -1047,6 +1105,12 @@ export async function generateNativeExportZip(
       dataSymbols: [
         ...(dataMdNames.length > 0 ? dataMdNames : ['10_data_symbols.md']),
         '10_data_symbols.json',
+      ],
+      understandFlow: [
+        ...(flowMdNames.length > 0 ? flowMdNames : ['11_crypto_flow.md']),
+        '11_crypto_flow.json',
+        ...(specMdNames.length > 0 ? specMdNames : ['12_format_spec.md']),
+        '12_format_spec.json',
       ],
     },
     agentHints:

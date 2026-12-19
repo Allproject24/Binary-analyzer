@@ -1,4 +1,5 @@
-import type { StringXrefGroupEntry, UnifiedSymbol } from '../../core/types/elf';
+import type { DisasmFunctionResult, StringXrefGroupEntry, UnifiedSymbol } from '../../core/types/elf';
+import { extractNativeConstants64 } from '../disasm/nativeConstants';
 import { formatHex } from '../../core/ui/format';
 import { relocTypeName } from '../parsers/dynamicInfo';
 import {
@@ -188,6 +189,7 @@ export interface MappedAnalysisJson {
     refStrings: Array<{ addr: string; text: string }>;
     callees: string[];
     callers: string[];
+    constants?: Array<{ value: string; hex: string; pc: string; reg: string }>;
   }>;
   relocations: {
     total: number;
@@ -222,6 +224,7 @@ export const CRYPTO_STRING_RE =
 export function buildMappedAnalysis(
   summary: NativeAnalysisSummary,
   rawBytes: Uint8Array | null,
+  disasmByAddr?: Map<number, DisasmFunctionResult>,
 ): MappedAnalysisJson {
   const warnings: string[] = [...summary.warnings];
   const d = summary.dynamic;
@@ -422,6 +425,16 @@ export function buildMappedAnalysis(
     refStrings: item.refStrings,
     callees: item.calleeAddrs.map((a) => symByAddr.get(a)?.fullName ?? formatHex(a)),
     callers: item.callerAddrs.map((a) => symByAddr.get(a)?.fullName ?? formatHex(a)),
+    constants: (() => {
+      const dis = disasmByAddr?.get(item.sym.address);
+      if (!dis || dis.instructions.length === 0) return [];
+      return extractNativeConstants64(dis.instructions).map((c) => ({
+        value: c.value,
+        hex: c.hex,
+        pc: formatHex(c.pc),
+        reg: c.reg,
+      }));
+    })(),
   }));
 
   // Relocations summary by type

@@ -4,6 +4,7 @@ import { disassembleAndAnnotateBase } from '../../core/disasm/annotatorBase';
 import { SymbolResolver } from '../../core/disasm/symbolResolver';
 import { resolveRawRodataAtVaddr } from '../../core/strings/rodata';
 import type { ImportResolver } from '../parsers/dynamicInfo';
+import { annotateNativeConstantsInline } from './nativeConstants';
 
 /**
  * Native-specific ARM64 annotator:
@@ -11,7 +12,7 @@ import type { ImportResolver } from '../parsers/dynamicInfo';
  * - Resolves ADRP+ADD / ADRP+LDR to GOT slots as got(name@lib).
  * - Resolves raw C-string / .rodata references.
  */
-export function disassembleAndAnnotateNativeFunction(
+export async function disassembleAndAnnotateNativeFunction(
   fileId: string,
   elf: ParsedElfFile,
   symbol: UnifiedSymbol,
@@ -22,7 +23,7 @@ export function disassembleAndAnnotateNativeFunction(
   resolverIn?: SymbolResolver,
   imports?: ImportResolver,
 ): Promise<DisasmFunctionResult> {
-  return disassembleAndAnnotateBase(
+  const result = await disassembleAndAnnotateBase(
     fileId,
     elf,
     symbol,
@@ -51,4 +52,6 @@ export function disassembleAndAnnotateNativeFunction(
     knownCallees,
     resolverIn,
   );
+  annotateNativeConstantsInline(result.instructions);
+  return result;
 }
