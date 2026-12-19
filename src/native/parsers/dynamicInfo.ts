@@ -284,6 +284,21 @@ function readDynamicTags(elf: ParsedElfFile): DynTags {
     if (tag === DT_NEEDED) out.needed.push(val);
     else if (!out.tags.has(tag)) out.tags.set(tag, val);
   }
+  // Jika PT_DYNAMIC kosong namun section .dynamic ada, coba fallback ke section header.
+  if (out.tags.size === 0 && out.needed.length === 0 && out.source === 'dynamic-segment') {
+    const sec = sections.find((s) => s.type === SHT_DYNAMIC || s.name === '.dynamic');
+    if (sec && sec.size >= 16 && sec.offset + 16 <= bytes.length) {
+      out.source = 'section-headers';
+      const secSize = Math.min(sec.size, bytes.length - sec.offset);
+      for (let pos = sec.offset; pos + 16 <= sec.offset + secSize; pos += 16) {
+        const tag = u64(view, pos, le);
+        const val = u64(view, pos + 8, le);
+        if (tag === 0) break;
+        if (tag === DT_NEEDED) out.needed.push(val);
+        else if (!out.tags.has(tag)) out.tags.set(tag, val);
+      }
+    }
+  }
   return out;
 }
 
@@ -319,6 +334,20 @@ export function parseDynamicInfo(elf: ParsedElfFile): DynamicParse {
   }
   const str = (o: number): string =>
     strOff >= 0 && o >= 0 && o < strMax ? readCString(bytes, strOff + o, 1024) : '';
+
+  const dynstrResolved = strOff >= 0;
+  if (!dynstrResolved && (strVa !== undefined || dyn.needed.length > 0)) {
+    const ptLoadDesc = programHeaders
+      .filter((p) => p.type === PT_LOAD)
+      .map((p) => `[0x${p.vaddr.toString(16)}..0x${(p.vaddr + p.filesz).toString(16)})->0x${p.offset.toString(16)}`)
+      .join(', ');
+    if (dyn.needed.length > 0) {
+      warnings.push('DT_NEEDED ditemukan tetapi .dynstr tidak dapat di-resolve.');
+    }
+    warnings.push(
+      `Diagnostik .dynstr gagal: DT_STRTAB=${strVa !== undefined ? `0x${strVa.toString(16)}` : 'tidak ada'}, e_shnum=${elf.header.eShnum}, PT_LOAD=${ptLoadDesc || 'kosong'}.`,
+    );
+  }
 
   const needed = dyn.needed.map(str).filter((n) => n.length > 0);
   const soname = T(DT_SONAME) !== undefined ? str(T(DT_SONAME)!) || null : null;
@@ -754,6 +783,8 @@ export function parseDynamicInfo(elf: ParsedElfFile): DynamicParse {
     source: dyn.source,
     soname,
     needed,
+    neededTagCount: dyn.needed.length,
+    dynstrResolved,
     buildId,
     android,
     abi: elf.header.eMachine === 183 ? 'arm64-v8a' : elf.header.eMachineName,

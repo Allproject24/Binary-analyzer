@@ -25,6 +25,7 @@ import {
   renderNativeOverview,
   renderNativeStringsView,
   renderNativeSymbolsShell,
+  symbolMatchesCategory,
 } from './renderers';
 
 const BATCH_SIZE = 60;
@@ -88,6 +89,7 @@ export class NativeApp {
   private isDisasmLoading = false;
   private isStringsLoading = false;
   private stringsQuery = '';
+  private selectedCategory = '';
   private symbolizeInput = '';
   private symbolizeHits: SymbolizeHit[] = [];
   private symbolizeSearched = false;
@@ -129,7 +131,7 @@ export class NativeApp {
       return renderNativeOverview(this.file);
     }
     if (this.activeTab === 'impexp') {
-      return renderNativeImpExpView(this.file);
+      return renderNativeImpExpView(this.file, this.selectedCategory);
     }
     if (this.activeTab === 'symbols') {
       this.loadedItems =
@@ -142,6 +144,7 @@ export class NativeApp {
         this.loadedItems.length,
         0,
         this.host.getFileCount(),
+        this.selectedCategory,
       );
     }
     if (this.activeTab === 'strings') {
@@ -251,6 +254,14 @@ export class NativeApp {
         if (scroller) scroller.scrollTop = 0;
         return true;
       }
+      case 'chip-category': {
+        const cat = el.dataset.category ?? '';
+        this.selectedCategory = this.selectedCategory === cat ? '' : cat;
+        this.host.renderAll();
+        const scroller = document.getElementById('main-scroll');
+        if (scroller) scroller.scrollTop = 0;
+        return true;
+      }
       case 'chip-source': {
         this.file.filter.source = el.dataset.source ?? '';
         this.host.renderAll();
@@ -271,6 +282,7 @@ export class NativeApp {
       case 'reset-filters': {
         this.file.filter.query = '';
         this.file.filter.source = '';
+        this.selectedCategory = '';
         this.host.renderAll();
         return true;
       }
@@ -359,6 +371,7 @@ export class NativeApp {
 
     return this.file.summary.symbols.filter((s) => {
       if (srcFilter && s.source !== srcFilter) return false;
+      if (this.selectedCategory && !symbolMatchesCategory(s.funcName, this.selectedCategory)) return false;
       if (!q) return true;
       if (s.fullName.toLowerCase().includes(q)) return true;
       if (s.address.toString(16).includes(qHex)) return true;
@@ -448,7 +461,7 @@ export class NativeApp {
     if (status) {
       const showCross = this.file.filter.crossFile && this.file.filter.query.trim().length > 0;
       status.innerHTML = `<span><strong>${formatNumber(this.loadedItems.length)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>${
-        this.file.filter.source || this.file.filter.query
+        this.file.filter.source || this.file.filter.query || this.selectedCategory
           ? `<button type="button" class="btn-link" data-action="reset-filters">Reset</button>`
           : `<span>Tap untuk detail</span>`
       }`;

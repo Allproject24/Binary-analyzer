@@ -9,7 +9,7 @@ import {
   scanBlTargets,
   type RawSymbol,
 } from '../../core/elf/symbolBase';
-import type { NativeSymbolSource } from '../types';
+import type { ExportEntry, NativeSymbolSource } from '../types';
 
 const NATIVE_SOURCE_PRIORITY: Record<NativeSymbolSource, number> = {
   symtab: 5,
@@ -19,7 +19,7 @@ const NATIVE_SOURCE_PRIORITY: Record<NativeSymbolSource, number> = {
   'bl-target': 1,
 };
 
-export function mergeNativeSymbols(elf: ParsedElfFile): {
+export function mergeNativeSymbols(elf: ParsedElfFile, dynamicExports: ExportEntry[] = []): {
   symbols: UnifiedSymbol[];
   sourceCounts: Record<NativeSymbolSource, number>;
   symbolByAddr: Map<number, UnifiedSymbol>;
@@ -28,6 +28,21 @@ export function mergeNativeSymbols(elf: ParsedElfFile): {
 
   for (const sym of parseElfSymTable(elf, SHT_SYMTAB, 'symtab')) raw.push(sym);
   for (const sym of parseElfSymTable(elf, SHT_DYNSYM, 'dynsym')) raw.push(sym);
+  // Fallback PT_DYNAMIC: bila section header .dynsym tidak ada (stripped/minimal), pakai ekspor dari DT_SYMTAB.
+  const seenDyn = new Set<number>(raw.filter((r) => r.source === 'dynsym').map((r) => r.address));
+  for (const exp of dynamicExports) {
+    if (exp.address > 0 && !seenDyn.has(exp.address)) {
+      seenDyn.add(exp.address);
+      raw.push({
+        address: exp.address,
+        endAddress: exp.size > 0 ? exp.address + exp.size : exp.address,
+        fullName: exp.name,
+        pkgName: 'dynsym',
+        funcName: exp.name,
+        source: 'dynsym',
+      });
+    }
+  }
   for (const sym of parsePltStubs(elf)) raw.push(sym);
   for (const sym of parseEhFrameUnwind(elf)) raw.push(sym);
 

@@ -68,7 +68,7 @@ export async function analyzeNativeFile(
   const dynParse = parseDynamicInfo(elf);
 
   onProgress('Menggabungkan simbol dynsym/symtab/PLT…', 65);
-  const merged = mergeNativeSymbols(elf);
+  const merged = mergeNativeSymbols(elf, dynParse.info.exports);
 
   onProgress('Mendeteksi stub PLT & memindai xref native…', 85);
   await ensureDisasmEngine();

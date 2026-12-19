@@ -54,6 +54,8 @@ export interface NativeDynamicInfo {
   source: 'dynamic-segment' | 'section-headers' | 'none';
   soname: string | null;
   needed: string[];
+  neededTagCount: number;
+  dynstrResolved: boolean;
   buildId: string;
   android: AndroidIdent | null;
   abi: string;

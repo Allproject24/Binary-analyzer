@@ -12,6 +12,63 @@ import {
 } from '../../core/ui/components';
 import type { NativeActiveFileState } from '../types';
 
+
+export type ImportCategoryId = 'crypto' | 'json' | 'file_io' | 'memory';
+
+export const IMPORT_CATEGORIES: ReadonlyArray<{
+  id: ImportCategoryId;
+  label: string;
+  regex: RegExp;
+}> = [
+  {
+    id: 'crypto',
+    label: 'crypto',
+    regex: /^(EVP_|argon2|chacha|aes|sodium_|mbedtls_|crypto_|SHA|MD5|HMAC|RAND_)/i,
+  },
+  {
+    id: 'json',
+    label: 'json',
+    regex: /(json|cJSON)/i,
+  },
+  {
+    id: 'file_io',
+    label: 'file_io',
+    regex: /^(fopen|open|read|write|mmap|fread|fwrite|fclose)$/i,
+  },
+  {
+    id: 'memory',
+    label: 'memory',
+    regex: /^(malloc|free|calloc|realloc|mmap|munmap)$/i,
+  },
+];
+
+export interface DetectedImportCategory {
+  id: ImportCategoryId;
+  label: string;
+  count: number;
+  regex: RegExp;
+}
+
+export function detectImportCategories(
+  imports: ReadonlyArray<{ name: string }>,
+): DetectedImportCategory[] {
+  const out: DetectedImportCategory[] = [];
+  for (const cat of IMPORT_CATEGORIES) {
+    let count = 0;
+    for (const imp of imports) {
+      if (cat.regex.test(imp.name)) count++;
+    }
+    if (count > 0) out.push({ id: cat.id, label: cat.label, count, regex: cat.regex });
+  }
+  return out;
+}
+
+export function symbolMatchesCategory(name: string, categoryId: string): boolean {
+  if (!categoryId) return true;
+  const cat = IMPORT_CATEGORIES.find((c) => c.id === categoryId);
+  return cat ? cat.regex.test(name) : true;
+}
+
 const DYN_ROWS = 400;
 
 export function buildNativeModeBadge(file: NativeActiveFileState): string {
@@ -42,7 +99,16 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
       ? `<div class="chip-wrap">${d.needed
           .map((lib) => `<span class="meta-pill mono">${escapeHtml(lib)}</span>`)
           .join('')}</div>`
-      : '<span class="muted">Statis (tanpa DT_NEEDED)</span>';
+      : d.neededTagCount > 0 && !d.dynstrResolved
+        ? '<span class="muted">DT_NEEDED: tidak dapat dibaca (.dynstr tidak ter-resolve)</span>'
+        : '<span class="muted">Statis (tanpa DT_NEEDED)</span>';
+
+  const detectedCats = detectImportCategories(d.imports);
+  const libSummaryParts: string[] = [];
+  if (d.needed.length > 0) libSummaryParts.push(`Library: ${d.needed.join(', ')}`);
+  else if (d.neededTagCount > 0 && !d.dynstrResolved) libSummaryParts.push('Library: tidak dapat dibaca (.dynstr gagal resolve)');
+  if (detectedCats.length > 0) libSummaryParts.push(`kategori import: ${detectedCats.map((c) => c.label).join(', ')}`);
+  const libSummaryText = libSummaryParts.join('; ');
 
   const sourceItems = [
     { key: 'dynsym', label: 'dynsym', count: sourceCounts.dynsym, cls: 'badge-dyn' },
@@ -145,6 +211,14 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
             <span class="kv-k">DT_NEEDED</span>
             <div class="kv-v">${neededHtml}</div>
           </div>
+          ${
+            libSummaryText
+              ? `<div class="kv-row kv-row-col">
+                  <span class="kv-k">Ringkasan Library &amp; Kategori</span>
+                  <span class="kv-v mono break-word tiny">${escapeHtml(libSummaryText)}</span>
+                </div>`
+              : ''
+          }
         </div>
       </section>
 
@@ -156,9 +230,24 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
   `;
 }
 
-export function renderNativeImpExpView(file: NativeActiveFileState): string {
+export function renderNativeImpExpView(file: NativeActiveFileState, selectedCategory = ''): string {
   const d = file.summary.dynamic;
-  const imps = d.imports.slice(0, DYN_ROWS);
+  const detectedCats = detectImportCategories(d.imports);
+  const filteredImports = selectedCategory
+    ? d.imports.filter((i) => symbolMatchesCategory(i.name, selectedCategory))
+    : d.imports;
+  const imps = filteredImports.slice(0, DYN_ROWS);
+  const catChipsHtml =
+    detectedCats.length > 0
+      ? `<div class="chip-row" aria-label="Filter kategori import">
+          <button type="button" class="filter-chip${!selectedCategory ? ' active' : ''}" data-action="chip-category" data-category="">Semua</button>
+          ${detectedCats
+            .map(
+              (c) => `<button type="button" class="filter-chip${selectedCategory === c.id ? ' active' : ''}" data-action="chip-category" data-category="${c.id}">${escapeHtml(c.label)}<span class="chip-count">${c.count}</span></button>`,
+            )
+            .join('')}
+        </div>`
+      : '';
   const exps = d.exports.slice(0, DYN_ROWS);
 
   const note = (total: number): string =>
@@ -196,9 +285,10 @@ export function renderNativeImpExpView(file: NativeActiveFileState): string {
   return `
     <div class="view-enter stack-12">
       <section class="section">
-        <div class="section-heading">Impor (${formatNumber(d.imports.length)})</div>
-        <div class="card card-pad-sm">
-          ${note(d.imports.length)}
+        <div class="section-heading">Impor (${formatNumber(filteredImports.length)}${selectedCategory ? ` · ${escapeHtml(selectedCategory)}` : ''})</div>
+        <div class="card card-pad-sm stack-8">
+          ${catChipsHtml}
+          ${note(filteredImports.length)}
           <div class="dyn-scroll"><table class="dyn-table">
             <thead><tr><th>Nama</th><th>Versi</th><th>Library</th><th>GOT</th><th>PLT</th><th>Call site</th><th>Sumber Lib</th></tr></thead>
             <tbody>${impRows || '<tr><td colspan="7" class="muted">Tidak ada impor.</td></tr>'}</tbody>
@@ -225,6 +315,7 @@ export function renderNativeSymbolsShell(
   totalCount: number,
   shownCount: number,
   multiFileCount: number,
+  selectedCategory = '',
 ): string {
   const { filter } = file;
   const sourceChips = [
@@ -236,6 +327,22 @@ export function renderNativeSymbolsShell(
     { id: 'bl-target', label: 'bl-target' },
   ];
 
+  const detectedCats = detectImportCategories(file.summary.dynamic.imports);
+  const nativePlaceholder =
+    detectedCats.length > 0
+      ? `Cari simbol atau kategori — ${detectedCats.map((c) => c.label).join(' · ')}...`
+      : 'Cari simbol...';
+  const catChipsHtml =
+    detectedCats.length > 0
+      ? `<div class="chip-row" aria-label="Kategori import">
+          <button type="button" class="filter-chip${!selectedCategory ? ' active' : ''}" data-action="chip-category" data-category="">Semua Kategori</button>
+          ${detectedCats
+            .map(
+              (c) => `<button type="button" class="filter-chip${selectedCategory === c.id ? ' active' : ''}" data-action="chip-category" data-category="${c.id}">${escapeHtml(c.label)}<span class="chip-count">${c.count}</span></button>`,
+            )
+            .join('')}
+        </div>`
+      : '';
   const showCross = filter.crossFile && filter.query.trim().length > 0;
 
   return `
@@ -244,7 +351,7 @@ export function renderNativeSymbolsShell(
         ${renderSearchInput({
           id: 'search-input',
           value: filter.query,
-          placeholder: 'Cari simbol C/C++, PLT, 0x……',
+          placeholder: nativePlaceholder,
           clearAction: 'clear-search',
         })}
 
@@ -264,10 +371,11 @@ export function renderNativeSymbolsShell(
       </div>
 
       <div class="list-filters">
+        ${catChipsHtml}
         <div class="list-status">
           <span><strong>${formatNumber(totalCount)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>
           ${
-            filter.source || filter.query
+            filter.source || filter.query || selectedCategory
               ? `<button type="button" class="btn-link" data-action="reset-filters">Reset</button>`
               : `<span>Tap untuk detail</span>`
           }

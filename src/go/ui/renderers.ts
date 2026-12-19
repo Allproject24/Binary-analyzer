@@ -120,6 +120,19 @@ export function renderGoOverview(file: GoActiveFileState): string {
                   <span class="kv-k">Main Path</span>
                   <span class="kv-v mono break-word tiny">${escapeHtml(buildInfo.mainPath || '-')}${buildInfo.mainVersion ? ` (${escapeHtml(buildInfo.mainVersion)})` : ''}</span>
                 </div>
+                ${
+                  summary.packages.length > 0
+                    ? `<div class="kv-row kv-row-col">
+                        <span class="kv-k">Paket teratas</span>
+                        <span class="kv-v mono break-word tiny">${escapeHtml(
+                          summary.packages
+                            .slice(0, 3)
+                            .map((pkg) => pkg.name)
+                            .join(', '),
+                        )}</span>
+                      </div>`
+                    : ''
+                }
                 <div class="kv-row">
                   <span class="kv-k">Versi Go</span>
                   <span class="kv-v mono accent-text">${escapeHtml(buildInfo.goVersion || '-')}</span>
@@ -281,14 +294,25 @@ export function renderGoSymbolsShell(
     { id: 'bl-target', label: 'bl-target' },
   ];
 
-  const topPkgs = summary.packages.slice(0, 24);
-  const pkgChips = [
-    `<button type="button" class="filter-chip${!filter.pkg ? ' active' : ''}" data-action="chip-pkg" data-pkg="">Semua Paket</button>`,
-    ...topPkgs.map(
-      (p) =>
-        `<button type="button" class="filter-chip${filter.pkg === p.name ? ' active' : ''}" data-action="chip-pkg" data-pkg="${escapeHtml(p.name)}" title="${escapeHtml(p.name)}">${escapeHtml(shortPkgName(p.name))}<span class="chip-count">${p.funcCount}</span></button>`,
-    ),
-  ].join('');
+  const topPkgs = summary.packages.slice(0, 5);
+  const pkgChips =
+    topPkgs.length > 0
+      ? [
+          `<button type="button" class="filter-chip${!filter.pkg ? ' active' : ''}" data-action="chip-pkg" data-pkg="">Semua Paket</button>`,
+          ...topPkgs.map(
+            (p) =>
+              `<button type="button" class="filter-chip${filter.pkg === p.name ? ' active' : ''}" data-action="chip-pkg" data-pkg="${escapeHtml(p.name)}" title="${escapeHtml(p.name)}">${escapeHtml(shortPkgName(p.name))}<span class="chip-count">${p.funcCount}</span></button>`,
+          ),
+        ].join('')
+      : '';
+  const top3Placeholder = summary.packages
+    .slice(0, 3)
+    .map((p) => p.name)
+    .filter(Boolean)
+    .join(', ');
+  const goSearchPlaceholder = top3Placeholder
+    ? `Cari fungsi Go — ${top3Placeholder}...`
+    : 'Cari simbol...';
 
   const selectedPkgObj = filter.pkg
     ? summary.packages.find((p) => p.name === filter.pkg)
@@ -321,7 +345,7 @@ export function renderGoSymbolsShell(
         ${renderSearchInput({
           id: 'search-input',
           value: filter.query,
-          placeholder: 'Cari fungsi Go, paket, 0x…, file.go…',
+          placeholder: goSearchPlaceholder,
           clearAction: 'clear-search',
         })}
 
@@ -341,7 +365,7 @@ export function renderGoSymbolsShell(
       </div>
 
       <div class="list-filters">
-        <div class="chip-row" aria-label="Filter paket Go">${pkgChips}</div>
+        ${pkgChips ? `<div class="chip-row" aria-label="Filter paket Go">${pkgChips}</div>` : ''}
 
         <div class="list-status">
           <span><strong>${formatNumber(totalCount)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>
