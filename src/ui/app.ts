@@ -12,6 +12,9 @@ import { escapeHtml, formatBytes, formatNumber } from './format';
 import {
   createSymbolRowElement,
   getSymbolDisplayData,
+  DEPS_PAGE,
+  renderDepRows,
+  renderDepsFooter,
   renderDetailView,
   renderExportView,
   renderLogView,
@@ -287,6 +290,19 @@ export class ElfAnalyzerApp {
           file.filter.source = '';
           file.selectedPkg = null;
           this.render();
+          break;
+        }
+        case 'more-deps':
+        case 'all-deps': {
+          if (!file) return;
+          const deps = file.summary.buildInfo.modules.filter((m) => m.kind === 'dep');
+          const cur = Math.min(deps.length, file.depsShown ?? DEPS_PAGE);
+          const next = action === 'all-deps' ? deps.length : Math.min(deps.length, cur + DEPS_PAGE);
+          file.depsShown = next;
+          // Append in place so the scroll position stays where it is.
+          document.getElementById('deps-list')?.insertAdjacentHTML('beforeend', renderDepRows(deps, cur, next));
+          const footer = document.getElementById('deps-footer');
+          if (footer) footer.outerHTML = renderDepsFooter(next, deps.length);
           break;
         }
         case 'load-more': {

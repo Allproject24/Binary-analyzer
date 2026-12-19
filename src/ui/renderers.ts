@@ -52,6 +52,39 @@ function formatStringDisplay(value: string, truncated?: boolean, raw?: boolean):
   return `${escapeHtml(shown)}${suffix}`;
 }
 
+export const DEPS_PAGE = 60;
+
+export function renderDepRows(
+  deps: Array<{ path: string; version?: string }>,
+  from: number,
+  to: number,
+): string {
+  return deps
+    .slice(from, to)
+    .map(
+      (m) => `<div class="mod-row">
+        <div class="mod-path mono">${escapeHtml(m.path)}</div>
+        <div class="mod-ver mono">${escapeHtml(m.version || '-')}</div>
+      </div>`,
+    )
+    .join('');
+}
+
+export function renderDepsFooter(shown: number, total: number): string {
+  const rest = total - shown;
+  return `<div class="deps-footer" id="deps-footer">
+    <p class="muted tiny deps-count">Menampilkan ${shown} dari ${total} modul</p>
+    ${
+      rest > 0
+        ? `<div class="deps-actions">
+            <button type="button" class="btn btn-secondary" data-action="more-deps">Selanjutnya (+${Math.min(DEPS_PAGE, rest)})</button>
+            ${rest > DEPS_PAGE ? `<button type="button" class="btn btn-ghost" data-action="all-deps">Tampilkan semua</button>` : ''}
+          </div>`
+        : ''
+    }
+  </div>`;
+}
+
 export function renderOverview(file: ActiveFileState): string {
   const { summary } = file;
   const { header, buildInfo, gopclntab, sourceCounts, callGraph } = summary;
@@ -80,20 +113,11 @@ export function renderOverview(file: ActiveFileState): string {
     { key: 'bl-target', label: 'bl-target', count: sourceCounts['bl-target'], cls: 'badge-bl' },
   ];
 
+  const depsShown = Math.min(deps.length, Math.max(DEPS_PAGE, file.depsShown ?? DEPS_PAGE));
   const depsHtml =
     deps.length > 0
-      ? `<div class="mod-list">
-          ${deps
-            .slice(0, 60)
-            .map(
-              (m) => `<div class="mod-row">
-                <div class="mod-path mono">${escapeHtml(m.path)}</div>
-                <div class="mod-ver mono">${escapeHtml(m.version || '-')}</div>
-              </div>`,
-            )
-            .join('')}
-        </div>
-        ${deps.length > 60 ? `<p class="muted tiny pad-top">Menampilkan 60 dari ${deps.length} modul (lengkap di ZIP).</p>` : ''}`
+      ? `<div class="mod-list" id="deps-list">${renderDepRows(deps, 0, depsShown)}</div>
+        ${renderDepsFooter(depsShown, deps.length)}`
       : '<p class="muted tiny">Tidak ada daftar modul dependensi.</p>';
 
   return `

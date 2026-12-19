@@ -7,7 +7,9 @@ import { ElfAnalyzerApp } from './ui/app';
  */
 function syncViewportHeight(): void {
   const vv = window.visualViewport;
-  const h = Math.round(vv ? vv.height : window.innerHeight);
+  // visualViewport.height shrinks when the page is pinch-zoomed; multiply by scale so only
+  // real shrinkage (soft keyboard) changes the app height, never zoom.
+  const h = Math.round(vv ? vv.height * vv.scale : window.innerHeight);
   const root = document.documentElement;
   root.style.setProperty('--app-h', `${h}px`);
   // Soft keyboard open => hide the bottom nav so it does not float above the keyboard.

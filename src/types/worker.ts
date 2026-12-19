@@ -121,4 +121,6 @@ export interface ActiveFileState {
   disasmCache: Map<number, DisasmFunctionResult>;
   stringHits: IndexedStringHit[];
   filter: SearchFilterState;
+  /** Number of dependency modules currently shown in the overview (default 60). */
+  depsShown?: number;
 }
