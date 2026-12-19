@@ -503,57 +503,43 @@ export function renderNativeExportView(
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
-                <div class="check-name mono">report.json</div>
-                <div class="muted tiny">Header ELF64, SHA-256, SONAME, Build-ID, NDK/ABI &amp; statistik</div>
+                <div class="check-name mono">REPORT.md</div>
+                <div class="muted tiny">Laporan terstruktur (identitas, algoritma, impor, key strings, peta fungsi) · ~${formatBytes(Math.max(4096, summary.symbols.length * 40))}</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
-                <div class="check-name mono">imports.csv</div>
-                <div class="muted tiny">${formatNumber(summary.dynamic.imports.length)} impor + GOT/PLT/library/call_sites</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">exports.csv</div>
-                <div class="muted tiny">${formatNumber(summary.dynamic.exports.length)} ekspor + addr/size/binding/visibility/type</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">relocations.csv</div>
-                <div class="muted tiny">${formatNumber(summary.dynamic.relocCount)} relokasi (APS2/RELR/RELA/REL)</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">summary_extra.json</div>
-                <div class="muted tiny">Ringkasan dinamis: SONAME, DT_NEEDED, NDK, PLT stub count</div>
+                <div class="check-name mono">analysis.json</div>
+                <div class="muted tiny">Master JSON terpetakan + byte sekitar string (64B/32B/16B) · ~${formatBytes(Math.max(16384, summary.rawStrings.length * 120 + summary.symbols.length * 80))}</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">raw_strings.json</div>
-                <div class="muted tiny">${formatNumber(summary.rawStrings.length)} raw string (GNU <code>strings -n 4</code>) + 3 tetangga sebelum/sesudah</div>
+                <div class="muted tiny">${formatNumber(summary.rawStrings.length)} raw string (GNU <code>strings -n 4</code>) + 3 tetangga · ~${formatBytes(Math.max(2048, summary.rawStrings.length * 180))}</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">algorithms.json</div>
-                <div class="muted tiny">Keyword algoritma (Cipher/KDF/Hash/Asym) &amp; header/versi terdeteksi</div>
+                <div class="muted tiny">Keyword algoritma (Cipher/KDF/Hash/Asym) &amp; header/versi · ~2–16 KB</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">imports.csv / exports.csv / relocations.csv / summary_extra.json</div>
+                <div class="muted tiny">${formatNumber(summary.dynamic.imports.length)} impor, ${formatNumber(summary.dynamic.exports.length)} ekspor, ${formatNumber(summary.dynamic.relocCount)} relokasi · ~${formatBytes(Math.max(2048, (summary.dynamic.imports.length + summary.dynamic.exports.length + summary.dynamic.relocCount) * 60))}</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">disasm_resolved.md / .txt</div>
-                <div class="muted tiny">Disassembly ARM64 native teranotasi (PLT &amp; GOT)</div>
+                <div class="muted tiny">Disassembly ARM64 native teranotasi (PLT &amp; GOT) · ~${formatBytes(Math.max(4096, Math.max(1, cachedCount) * 1500))}</div>
               </div>
             </div>
           </div>
@@ -568,7 +554,7 @@ export function renderNativeExportView(
           }
 
           <button type="button" class="btn btn-primary btn-export" data-action="export-zip" ${isBusy ? 'disabled' : ''}>
-            ${isBusy ? 'Memproses nativeZip…' : 'Ekspor nativeZip'}
+            ${isBusy ? 'Memproses ZIP…' : 'Ekspor ZIP'}
           </button>
         </div>
       </section>

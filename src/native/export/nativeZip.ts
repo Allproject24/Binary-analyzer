@@ -3,6 +3,7 @@ import { formatHex } from '../../core/ui/format';
 import { ZipWriter, csvEscape } from '../../core/zip/writer';
 import { RELOC_SECTION_NAMES, relocTypeName } from '../parsers/dynamicInfo';
 import { detectAlgorithmKeywords, detectHeaderVersionStrings } from '../parsers/rawStrings';
+import { buildMappedAnalysis, buildReportMarkdown } from './mappedReport';
 import type { NativeAnalysisSummary } from '../types';
 
 function buildImportsCsv(summary: NativeAnalysisSummary): string {
@@ -228,6 +229,7 @@ function buildAlgorithmsJson(summary: NativeAnalysisSummary) {
 export async function generateNativeExportZip(
   summary: NativeAnalysisSummary,
   disasms: DisasmFunctionResult[],
+  rawBytes: Uint8Array | null = null,
 ): Promise<Blob> {
   const zip = new ZipWriter();
 
@@ -255,6 +257,9 @@ export async function generateNativeExportZip(
     disassembledFunctions: disasms.length,
   };
 
+  const mappedAnalysis = buildMappedAnalysis(summary, rawBytes);
+  zip.file('REPORT.md', buildReportMarkdown(mappedAnalysis));
+  zip.file('analysis.json', JSON.stringify(mappedAnalysis, null, 2));
   zip.file('report.json', JSON.stringify(report, null, 2));
   zip.file('imports.csv', buildImportsCsv(summary));
   zip.file('exports.csv', buildExportsCsv(summary));

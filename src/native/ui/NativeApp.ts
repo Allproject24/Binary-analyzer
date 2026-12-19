@@ -845,7 +845,8 @@ export class NativeApp {
 
       if (res.type === 'DISASM_BATCH_DONE') {
         this.host.updateProgress('Mengompresi nativeZip…', 95);
-        const blob = await generateNativeExportZip(this.file.summary, res.results);
+        const rawBuf = this.host.getRawBytes(this.file.fileId);
+        const blob = await generateNativeExportZip(this.file.summary, res.results, rawBuf ? new Uint8Array(rawBuf) : null);
         const safeBase = this.file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
         triggerDownloadBlob(blob, `${safeBase}_native_analysis.zip`);
       }
