@@ -238,18 +238,12 @@ export class GoApp {
             </section>`
           : '';
 
-      const marker = '</div>
-    </div>
-  `;';
       if (relatedHtml || constsHtml) {
-        html = html.replace('</div></div>', '</div></div>');
-        const idx = html.lastIndexOf('</div>
-    </div>');
+        const idx = html.lastIndexOf('</div>\n    </div>');
         if (idx >= 0) {
           html = `${html.slice(0, idx)}${relatedHtml}${constsHtml}${html.slice(idx)}`;
         }
       }
-      void marker;
     }
     return html;
   }
