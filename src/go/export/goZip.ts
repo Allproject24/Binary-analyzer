@@ -428,6 +428,99 @@ export async function generateGoExportZip(
     stringsXrefCount: stringsXrefFull.length,
   };
 
+  const goStructure: Record<string, string> = {
+    '00_START_HERE.md': 'Entry point: ringkasan binary Go, quick findings, TOC, dan lookup cepat.',
+    '_meta.json': 'Metadata machine-readable untuk AI (structure, counts, quickFacts, howToFind, agentHints).',
+    'report.json': 'Ringkasan metadata analisis Go mode (buildInfo, gopclntab, packages, warnings).',
+    'symbols.csv': 'Daftar lengkap simbol fungsi Go (alamat, ukuran, paket, sumber file/baris).',
+    'callgraph.json': 'Graf pemanggilan fungsi (nodes dan edges).',
+    'packages.json': 'Daftar paket dan file sumber beserta jumlah fungsi.',
+    'types.json': 'Definisi struct dan field Go hasil ekstraksi.',
+    'signatures.json': 'Signature fungsi Go (parameter dan return types).',
+    'constants.json': 'Konstanta 64-bit hasil ekstraksi dari disassembly.',
+    'strings_xref.json': 'String dan referensi fungsi/instruksi terkait.',
+    'disasm_resolved.md': 'Disassembly ARM64 Go teranotasi lengkap (big file).',
+    'disasm_resolved.txt': 'Disassembly ARM64 Go plain text (big file).',
+    'skeleton/': 'Stub go.mod, file .go per paket, dan skeleton assembly _arm64.s.',
+  };
+
+  const goMeta = {
+    version: '2.0',
+    mode: 'go',
+    generatedAt: report.generatedAt,
+    fileName: summary.fileName,
+    fileSha256: summary.header.sha256 || null,
+    structure: goStructure,
+    counts: {
+      symbols: summary.symbols.length,
+      packages: summary.packages.length,
+      callGraphNodes: summary.callGraph.nodeCount,
+      callGraphEdges: summary.callGraph.edgeCount,
+      types: summary.goTypes.structs.length,
+      signatures: summary.goSignatures.length,
+      stringsXref: stringsXrefFull.length,
+      disassembledFunctions: disasms.length,
+      warnings: summary.warnings.length,
+    },
+    quickFacts: {
+      goVersion: summary.buildInfo.goVersion || null,
+      mainPath: summary.buildInfo.mainPath || null,
+      topPackages: summary.packages.slice(0, 10).map((p) => `${p.name} (${p.funcCount})`),
+    },
+    howToFind: {
+      summary: 'report.json',
+      symbols: 'symbols.csv',
+      callGraph: 'callgraph.json',
+      packages: 'packages.json',
+      types: 'types.json',
+      signatures: 'signatures.json',
+      constants: 'constants.json',
+      stringsXref: 'strings_xref.json',
+      disasm: 'disasm_resolved.md',
+      skeleton: 'skeleton/',
+    },
+    agentHints:
+      'Mulai dari 00_START_HERE.md lalu cek packages.json, types.json, dan signatures.json untuk memetakan struktur protokol/kode Go. Gunakan strings_xref.json dan constants.json sebelum membuka file besar disasm_resolved.md/.txt.',
+  };
+
+  const goStartHereLines: string[] = [
+    `# START HERE — ${summary.fileName} (Go Mode)`,
+    '',
+    '## 1. File Identity Singkat',
+    `- **Nama / Ukuran**: \`${summary.fileName}\` (${summary.fileSize} byte)`,
+    `- **SHA-256**: \`${summary.header.sha256 || 'null'}\``,
+    `- **Arch / Type**: ${summary.header.eMachineName} / ${summary.header.eTypeName}`,
+    `- **Go Version**: \`${summary.buildInfo.goVersion || 'null'}\``,
+    `- **Main Path**: \`${summary.buildInfo.mainPath || 'null'}\``,
+    '',
+    '## 2. Quick Findings',
+    `- **Simbol / Paket**: ${summary.symbols.length} / ${summary.packages.length}`,
+    `- **Call Graph**: ${summary.callGraph.nodeCount} nodes, ${summary.callGraph.edgeCount} edges`,
+    `- **Types / Signatures**: ${summary.goTypes.structs.length} / ${summary.goSignatures.length}`,
+    `- **Strings XREF**: ${stringsXrefFull.length}`,
+    `- **Warnings**: ${summary.warnings.length}`,
+    '',
+    '## 3. Cara Baca ZIP Ini (TOC)',
+    '',
+    '| File | Deskripsi |',
+    '| --- | --- |',
+    ...Object.entries(goStructure).map(([k, v]) => `| \`${k}\` | ${v} |`),
+    '',
+    '## 4. Lookup Cepat',
+    '',
+    '| Yang Dicari | Buka File |',
+    '| --- | --- |',
+    '| Struktur struct & field | `types.json` |',
+    '| Signature fungsi | `signatures.json` |',
+    '| Konstanta 64-bit | `constants.json` |',
+    '| String & xref fungsi | `strings_xref.json` |',
+    '| Skeleton Go & asm | `skeleton/` |',
+    '| Disasm lengkap (big file) | `disasm_resolved.md` / `disasm_resolved.txt` |',
+    '',
+  ];
+
+  zip.file('00_START_HERE.md', goStartHereLines.join('\n'));
+  zip.file('_meta.json', JSON.stringify(goMeta, null, 2));
   zip.file('report.json', JSON.stringify(report, null, 2));
   zip.file('symbols.csv', buildSymbolsCsv(summary));
   zip.file('callgraph.json', JSON.stringify(callGraphJson, null, 2));

@@ -36,7 +36,7 @@ const IMPORT_CATEGORY_RULES: ReadonlyArray<{
   },
 ];
 
-function classifyImportCategory(name: string): 'crypto' | 'json' | 'file_io' | 'memory' | 'other' {
+export function classifyImportCategory(name: string): 'crypto' | 'json' | 'file_io' | 'memory' | 'other' {
   for (const rule of IMPORT_CATEGORY_RULES) {
     if (rule.regex.test(name)) return rule.key;
   }
@@ -89,6 +89,7 @@ function extractByteWindows(
 export interface MappedStringItem {
   addr: string;
   offset: string;
+  length: number;
   text: string;
   bytesFromAddrHex: string;
   bytesAfterHex: string;
@@ -195,7 +196,7 @@ export interface MappedAnalysisJson {
   warnings: string[];
 }
 
-const CRYPTO_STRING_RE =
+export const CRYPTO_STRING_RE =
   /AES|ChaCha|Salsa|Blowfish|Twofish|RC4|HKDF|PBKDF2|argon2|scrypt|bcrypt|SHA[-_]?(?:1|256|384|512|3)|keccak|blake[23]|HMAC|poly1305|MD5|ed25519|x25519|curve25519|RSA|ECDSA|ECDH|secp256/i;
 
 export function buildMappedAnalysis(
@@ -332,6 +333,7 @@ export function buildMappedAnalysis(
     return {
       addr: s.addr > 0 ? formatHex(s.addr) : '',
       offset: formatHex(s.offset),
+      length: s.length,
       text: s.text,
       bytesFromAddrHex: win.bytesFromAddrHex,
       bytesAfterHex: win.bytesAfterHex,
@@ -364,7 +366,7 @@ export function buildMappedAnalysis(
 
   if (otherCandidates.length > MAX_OTHER_STRINGS) {
     warnings.push(
-      `strings.other dibatasi ke ${MAX_OTHER_STRINGS} sampel dari ${otherCandidates.length} string; daftar lengkap tersedia di raw_strings.json.`,
+      `strings.other dibatasi ke ${MAX_OTHER_STRINGS} sampel dari ${otherCandidates.length} string; daftar lengkap tersedia di 99_raw_strings.json.`,
     );
   }
   if (clampCount > 0) {

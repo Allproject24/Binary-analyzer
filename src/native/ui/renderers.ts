@@ -488,60 +488,105 @@ export function renderNativeExportView(
 ): string {
   const { summary } = file;
   const cachedCount = file.disasmCache.size;
+  const impCount = summary.dynamic.imports.length;
+  const expCount = summary.dynamic.exports.length;
+  const relCount = summary.dynamic.relocCount;
+  const rawCount = summary.rawStrings.length;
+  const symCount = summary.symbols.length;
+
+  const groups: Array<{
+    title: string;
+    items: Array<{ name: string; desc: string; size: string }>;
+  }> = [
+    {
+      title: 'BACA DULU',
+      items: [
+        { name: '00_START_HERE.md', desc: 'Ringkasan, quick findings, TOC, dan lookup cepat', size: '~3–8 KB' },
+        { name: '_meta.json', desc: 'Metadata machine-readable untuk AI + mapping file lama', size: '~3–6 KB' },
+      ],
+    },
+    {
+      title: 'RINGKAS',
+      items: [
+        { name: '01_file_identity.md / .json', desc: 'Nama, ukuran, SHA-256, SONAME, Build-ID, NDK, ABI', size: '~1–2 KB' },
+        { name: '02_algorithms.md / .json', desc: 'Algoritma terdeteksi (Cipher / KDF / Hash-MAC / Asym)', size: '~2–12 KB' },
+        { name: '03_headers_versions.md / .json', desc: 'String versi/format header + alamat', size: '~1–8 KB' },
+        { name: '04_imports.md / .json / .csv', desc: `${formatNumber(impCount)} impor per kategori (GOT/PLT/callSites)`, size: `~${formatBytes(Math.max(2048, impCount * 140))}` },
+        { name: '05_exports.md / .json / .csv', desc: `${formatNumber(expCount)} simbol ekspor library`, size: `~${formatBytes(Math.max(1024, expCount * 110))}` },
+      ],
+    },
+    {
+      title: 'STRING + KONTEKS',
+      items: [
+        { name: '06_strings_crypto.md / .json', desc: 'String crypto + byte window (16B before, 64B from, 32B after)', size: '~8–80 KB' },
+        { name: '06_strings_header.md / .json', desc: 'String header/versi + byte window (auto-split > 500 baris)', size: '~4–40 KB' },
+        { name: '06_strings_other.md', desc: 'Hingga 500 sampel string lain (tanpa byte context)', size: '~16–48 KB' },
+      ],
+    },
+    {
+      title: 'FUNGSI',
+      items: [
+        { name: '07_functions_priority.md', desc: 'Top 200 fungsi berdasarkan refStrings + callees + callers', size: '~12–36 KB' },
+        { name: '07_functions_crypto.md', desc: 'Fungsi yang mereferensi minimal satu string crypto', size: '~2–24 KB' },
+        { name: '07_functions_imports.md', desc: 'Fungsi pemanggil impor crypto / json / file_io / memory', size: '~2–24 KB' },
+        { name: '07_functions.json', desc: `Hingga 2.000 fungsi prioritas dari ${formatNumber(symCount)} simbol`, size: `~${formatBytes(Math.max(4096, Math.min(2000, symCount) * 260))}` },
+      ],
+    },
+    {
+      title: 'DETAIL',
+      items: [
+        { name: '08_relocations.md / .json / .csv', desc: `${formatNumber(relCount)} relokasi (ringkasan tipe + CSV penuh)`, size: `~${formatBytes(Math.max(2048, relCount * 60))}` },
+        { name: '09_warnings.md', desc: `Diagnostic .dynstr, field kosong, byte clamp, & cap (${summary.warnings.length}+)`, size: '~1–4 KB' },
+      ],
+    },
+    {
+      title: 'BESAR / RAW',
+      items: [
+        { name: '99_disasm_resolved.md / .txt', desc: 'Disassembly ARM64 native teranotasi lengkap', size: `~${formatBytes(Math.max(4096, Math.max(1, cachedCount) * 1500))}` },
+        { name: '99_raw_strings.json', desc: `${formatNumber(rawCount)} raw string (GNU strings -n 4) + 3 tetangga`, size: `~${formatBytes(Math.max(2048, rawCount * 180))}` },
+        { name: '99_analysis_master.json', desc: 'Master analysis.json legacy untuk kompatibilitas', size: `~${formatBytes(Math.max(16384, rawCount * 120 + symCount * 80))}` },
+        { name: '99_summary_extra.json', desc: 'Metadata dinamis & relokasi tambahan (legacy)', size: '~2–6 KB' },
+      ],
+    },
+  ];
+
+  const groupsHtml = groups
+    .map(
+      (g) => `
+        <div class="export-group">
+          <div class="export-group-title">${escapeHtml(g.title)}</div>
+          <div class="export-group-list">
+            ${g.items
+              .map(
+                (item) => `<div class="export-item">
+                  <span class="check-dot">✓</span>
+                  <div class="export-item-body">
+                    <div class="export-item-top">
+                      <span class="check-name mono">${escapeHtml(item.name)}</span>
+                      <span class="export-item-size mono muted tiny">${escapeHtml(item.size)}</span>
+                    </div>
+                    <div class="muted tiny">${escapeHtml(item.desc)}</div>
+                  </div>
+                </div>`,
+              )
+              .join('')}
+          </div>
+        </div>`,
+    )
+    .join('');
 
   return `
     <div class="view-enter stack-12">
       <section class="section">
-        <div class="section-heading">Ekspor Native ZIP (nativeZip)</div>
+        <div class="section-heading">Ekspor Native ZIP (v2.0 Terstruktur)</div>
         <div class="card card-pad-sm stack-12">
           <div class="export-head">
             <div class="export-file mono truncate">${escapeHtml(file.fileName)}</div>
-            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${cachedCount} fungsi ter-cache · ${formatNumber(summary.dynamic.relocCount)} relokasi</div>
+            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${cachedCount} fungsi ter-cache · ${formatNumber(relCount)} relokasi</div>
           </div>
 
-          <div class="check-list">
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">REPORT.md</div>
-                <div class="muted tiny">Laporan terstruktur (identitas, algoritma, impor, key strings, peta fungsi) · ~${formatBytes(Math.max(4096, summary.symbols.length * 40))}</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">analysis.json</div>
-                <div class="muted tiny">Master JSON terpetakan + byte sekitar string (64B/32B/16B) · ~${formatBytes(Math.max(16384, summary.rawStrings.length * 120 + summary.symbols.length * 80))}</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">raw_strings.json</div>
-                <div class="muted tiny">${formatNumber(summary.rawStrings.length)} raw string (GNU <code>strings -n 4</code>) + 3 tetangga · ~${formatBytes(Math.max(2048, summary.rawStrings.length * 180))}</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">algorithms.json</div>
-                <div class="muted tiny">Keyword algoritma (Cipher/KDF/Hash/Asym) &amp; header/versi · ~2–16 KB</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">imports.csv / exports.csv / relocations.csv / summary_extra.json</div>
-                <div class="muted tiny">${formatNumber(summary.dynamic.imports.length)} impor, ${formatNumber(summary.dynamic.exports.length)} ekspor, ${formatNumber(summary.dynamic.relocCount)} relokasi · ~${formatBytes(Math.max(2048, (summary.dynamic.imports.length + summary.dynamic.exports.length + summary.dynamic.relocCount) * 60))}</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">disasm_resolved.md / .txt</div>
-                <div class="muted tiny">Disassembly ARM64 native teranotasi (PLT &amp; GOT) · ~${formatBytes(Math.max(4096, Math.max(1, cachedCount) * 1500))}</div>
-              </div>
-            </div>
+          <div class="export-groups">
+            ${groupsHtml}
           </div>
 
           ${
