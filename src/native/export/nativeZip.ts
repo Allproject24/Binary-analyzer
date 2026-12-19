@@ -656,6 +656,61 @@ function buildWarningsMd(warnings: string[]): string {
   return lines.join('\n');
 }
 
+function buildSplitDataSymbolsMdFiles(
+  dataSymbols: NonNullable<MappedAnalysisJson['dataSymbols']>,
+): Array<{ fileName: string; content: string }> {
+  const header = [
+    `# Data Symbols (${dataSymbols.length})`,
+    '',
+    '_Simbol DATA non-fungsi (STT_OBJECT, C++ typeinfo/vtable/metadata, dll). Tidak di-disasm._',
+    '',
+    '| Addr | Offset | Size | ELF Type | Section | Name | Demangled Hint | Preview |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+  ];
+  if (dataSymbols.length === 0) {
+    return [
+      {
+        fileName: '10_data_symbols.md',
+        content: [...header, '| - | - | 0 | - | - | _(tidak ada simbol DATA)_ | - | - |', ''].join('\n'),
+      },
+    ];
+  }
+
+  const rows = dataSymbols.map(
+    (d) =>
+      `| \`${d.addr}\` | \`${d.offset ?? '-'}\` | ${d.size} | \`${escMdCell(d.elfType)}\` | \`${escMdCell(d.section)}\` | \`${escMdCell(d.name.slice(0, 64))}\` | ${escMdCell((d.demangledHint ?? '-').slice(0, 48))} | \`${escMdCell(d.preview.slice(0, 40))}\` |`,
+  );
+
+  const maxRowsPerFile = Math.max(100, MAX_MD_LINES_PER_SPLIT - header.length - 4);
+  if (rows.length <= maxRowsPerFile) {
+    return [
+      {
+        fileName: '10_data_symbols.md',
+        content: [...header, ...rows, ''].join('\n'),
+      },
+    ];
+  }
+
+  const letters = 'abcdefghijklmnopqrstuvwxyz';
+  const out: Array<{ fileName: string; content: string }> = [];
+  for (let i = 0, part = 0; i < rows.length; i += maxRowsPerFile, part++) {
+    const suffix = part < letters.length ? letters[part] : `p${part + 1}`;
+    const slice = rows.slice(i, i + maxRowsPerFile);
+    out.push({
+      fileName: `10${suffix}_data_symbols.md`,
+      content: [
+        `# Data Symbols — Bagian ${part + 1} (total ${dataSymbols.length})`,
+        '',
+        '| Addr | Offset | Size | ELF Type | Section | Name | Demangled Hint | Preview |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- |',
+        ...slice,
+        '',
+      ].join('\n'),
+    });
+  }
+  return out;
+}
+
 function buildStartHereMd(
   analysis: MappedAnalysisJson,
   algoPayload: ReturnType<typeof buildAlgorithmsPayload>,
@@ -728,7 +783,8 @@ function buildStartHereMd(
     '| Fungsi prioritas (top 200) | `07_functions_priority.md` |',
     '| Fungsi yang memanggil import penting | `07_functions_imports.md` |',
     '| Relokasi | `08_relocations.md` / `08_relocations.json` / `08_relocations.csv` |',
-    '| Peringatan .dynstr dsb | `09_warnings.md` |',
+    '| Peringatan .dynstr / DATA skip / INVALID_FUNC | `09_warnings.md` |',
+    '| Simbol DATA (typeinfo/vtable/konstanta) | `10_data_symbols.md` / `10_data_symbols.json` |',
     '| Disasm lengkap (big file) | `99_disasm_resolved.md` / `99_disasm_resolved.txt` |',
     '| Semua string mentah (big file) | `99_raw_strings.json` |',
     '',
@@ -745,7 +801,14 @@ export async function generateNativeExportZip(
   const zip = new ZipWriter();
   const generatedAt = new Date().toISOString();
 
+  const validFuncAddrSet = new Set(
+    summary.symbols.filter((s) => !s.kind || s.kind === 'FUNC').map((s) => s.address),
+  );
+  const validDisasms = disasms.filter((d) => validFuncAddrSet.has(d.symbolAddress));
+
   const analysis = buildMappedAnalysis(summary, rawBytes);
+  const dataSymbolsList = analysis.dataSymbols ?? [];
+  const dataMdFiles = buildSplitDataSymbolsMdFiles(dataSymbolsList);
   const algoPayload = buildAlgorithmsPayload(summary, analysis);
   const headerItems = buildHeadersVersionsPayload(summary);
   const relJson = buildRelocationsJson(summary, analysis);
@@ -828,9 +891,15 @@ export async function generateNativeExportZip(
   // 09 Warnings
   addEntry('09_warnings.md', 'Semua diagnostic (.dynstr, field kosong, byte clamp, cap fungsi/string).', buildWarningsMd(analysis.warnings));
 
+  // 10 Data Symbols
+  for (const part of dataMdFiles) {
+    addEntry(part.fileName, 'Daftar simbol DATA non-fungsi + demangled hint + preview (tanpa disasm).', part.content);
+  }
+  addEntry('10_data_symbols.json', 'Daftar simbol DATA lengkap (name, demangledHint, elfType, section, addr, offset, size, preview).', JSON.stringify(dataSymbolsList, null, 2));
+
   // 99 Big / legacy files
-  addEntry('99_disasm_resolved.md', 'Disassembly ARM64 native teranotasi lengkap (big file).', buildDisasmMarkdown(summary, disasms));
-  addEntry('99_disasm_resolved.txt', 'Disassembly ARM64 native plain text (big file).', buildDisasmText(summary, disasms));
+  addEntry('99_disasm_resolved.md', 'Disassembly ARM64 native teranotasi lengkap — hanya FUNC valid (big file).', buildDisasmMarkdown(summary, validDisasms));
+  addEntry('99_disasm_resolved.txt', 'Disassembly ARM64 native plain text — hanya FUNC valid (big file).', buildDisasmText(summary, validDisasms));
   addEntry('99_raw_strings.json', 'Semua raw strings GNU strings -n 4 + 3 tetangga (big file).', JSON.stringify(buildRawStringsJson(summary), null, 2));
   addEntry('99_analysis_master.json', 'Master analysis.json legacy untuk kompatibilitas penuh (big file).', JSON.stringify(analysis, null, 2));
   addEntry('99_summary_extra.json', 'Ringkasan tambahan metadata dinamis & relokasi (legacy).', JSON.stringify(buildSummaryExtraJson(summary), null, 2));
@@ -856,6 +925,10 @@ export async function generateNativeExportZip(
       stringsHeader: analysis.strings.header.length,
       stringsOtherSample: analysis.strings.other.length,
       functionsAll: analysis.functions.length,
+      functionsValid: summary.classificationCounts?.func ?? validFuncAddrSet.size,
+      dataSymbols: summary.classificationCounts?.data ?? dataSymbolsList.length,
+      invalidFuncs: summary.classificationCounts?.invalidFunc ?? 0,
+      fallbackRejected: summary.classificationCounts?.fallbackRejected ?? 0,
       functionsCrypto: fnCrypto.count,
       functionsPriority: Math.min(TOP_PRIORITY_FUNCTIONS, analysis.functions.length),
       relocations: summary.dynamic.relocCount,
@@ -883,6 +956,8 @@ export async function generateNativeExportZip(
       functionsAll: '07_functions.json',
       relocations: '08_relocations.md',
       warnings: '09_warnings.md',
+      dataSymbols: dataMdFiles[0]?.fileName ?? '10_data_symbols.md',
+      dataSymbolsJson: '10_data_symbols.json',
       disasm: '99_disasm_resolved.md',
       rawStrings: '99_raw_strings.json',
       masterAnalysis: '99_analysis_master.json',

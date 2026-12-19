@@ -60,6 +60,8 @@ export interface ElfProgramHeader {
   align: number;
 }
 
+export type SymbolKind = 'FUNC' | 'DATA' | 'IMPOR' | 'META' | 'INVALID_FUNC';
+
 export interface UnifiedSymbol {
   address: number;
   endAddress: number;
@@ -73,6 +75,20 @@ export interface UnifiedSymbol {
   sourceFile: string;
   lineStart: number;
   lineEnd: number;
+  /** Optional ELF metadata & classification populated by Native mode. */
+  elfType?: number;
+  elfTypeName?: string;
+  elfBind?: string;
+  elfVisibility?: string;
+  shndx?: number;
+  kind?: SymbolKind;
+  kindReason?: string;
+  sectionName?: string;
+  sectionFlags?: string;
+  fileOffset?: number;
+  demangledHint?: string;
+  preview?: string;
+  previewIsAscii?: boolean;
 }
 
 export interface StringXref {
@@ -167,6 +183,7 @@ export interface SearchFilterState {
   query: string;
   pkg: string;
   source: string;
+  kind?: string;
   crossFile: boolean;
 }
 

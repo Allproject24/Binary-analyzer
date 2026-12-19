@@ -1,4 +1,4 @@
-import type { IndexedStringHit } from '../../core/types/elf';
+import type { IndexedStringHit, UnifiedSymbol } from '../../core/types/elf';
 import {
   escapeHtml,
   formatBytes,
@@ -11,6 +11,7 @@ import {
   renderSymbolsFooter,
 } from '../../core/ui/components';
 import type { NativeActiveFileState } from '../types';
+import { bytesToHexPreview } from '../parsers/symbolClassifier';
 import { detectAlgorithmKeywords, detectHeaderVersionStrings } from '../parsers/rawStrings';
 
 
@@ -136,6 +137,13 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
 
   return `
     <div class="view-enter stack-12">
+      ${
+        summary.classificationCounts && summary.classificationCounts.sttFuncCount === 0
+          ? `<div class="alert alert-info">
+              <span>Tidak ada simbol STT_FUNC terdeteksi; kode internal mungkin hanya dapat dijangkau lewat callgraph/PLT/unwind/bl-target.</span>
+            </div>`
+          : ''
+      }
       ${warningsHtml}
 
       <div class="stat-grid">
@@ -150,9 +158,9 @@ export function renderNativeOverview(file: NativeActiveFileState): string {
           <div class="stat-sub">${d.usedApackedRelocs ? 'APS2 packed' : 'standar'}</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Fungsi</div>
-          <div class="stat-value">${formatNumber(sourceCounts.dynsym + sourceCounts.symtab)}</div>
-          <div class="stat-sub">${formatNumber(summary.symbols.length)} total terindeks</div>
+          <div class="stat-label">Fungsi Valid</div>
+          <div class="stat-value">${formatNumber(summary.classificationCounts?.func ?? sourceCounts.dynsym + sourceCounts.symtab)}</div>
+          <div class="stat-sub">${formatNumber(summary.classificationCounts?.data ?? 0)} data · ${formatNumber(summary.classificationCounts?.invalidFunc ?? 0)} invalid</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">Ukuran File</div>
@@ -337,6 +345,7 @@ export function renderNativeSymbolsShell(
   shownCount: number,
   multiFileCount: number,
   selectedCategory = '',
+  selectedKind = '',
 ): string {
   const { filter } = file;
   const sourceChips = [
@@ -364,6 +373,18 @@ export function renderNativeSymbolsShell(
             .join('')}
         </div>`
       : '';
+  const kindChips = [
+    { id: '', label: 'Semua' },
+    { id: 'FUNC', label: 'Fungsi' },
+    { id: 'DATA', label: 'Data' },
+    { id: 'IMPOR', label: 'Impor' },
+  ];
+  const cls = file.summary.classificationCounts;
+  const funcCnt = cls?.func ?? file.summary.symbols.filter((s) => s.kind === 'FUNC').length;
+  const dataCnt = cls?.data ?? file.summary.symbols.filter((s) => s.kind === 'DATA').length;
+  const imporCnt = cls?.impor ?? file.summary.dynamic.imports.length;
+  const metaCnt = cls?.meta ?? file.summary.symbols.filter((s) => s.kind === 'META').length;
+  const showNoSttFuncBanner = cls !== undefined && cls.sttFuncCount === 0;
   const showCross = filter.crossFile && filter.query.trim().length > 0;
 
   return `
@@ -392,13 +413,27 @@ export function renderNativeSymbolsShell(
       </div>
 
       <div class="list-filters">
+        <div class="chip-row" aria-label="Filter tipe simbol">
+          ${kindChips
+            .map(
+              (c) => `<button type="button" class="filter-chip${selectedKind === c.id ? ' active' : ''}" data-action="chip-kind" data-kind="${c.id}">${c.label}</button>`,
+            )
+            .join('')}
+        </div>
         ${catChipsHtml}
+        ${
+          showNoSttFuncBanner
+            ? `<div class="alert alert-info" style="margin:4px 0">
+                <span class="tiny">Tidak ada simbol STT_FUNC terdeteksi; kode internal mungkin hanya dapat dijangkau lewat callgraph/PLT/unwind/bl-target.</span>
+              </div>`
+            : ''
+        }
         <div class="list-status">
-          <span><strong>${formatNumber(totalCount)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>
+          <span class="mono tiny"><strong>${formatNumber(funcCnt)}</strong> fungsi, <strong>${formatNumber(dataCnt)}</strong> data, <strong>${formatNumber(imporCnt)}</strong> impor, <strong>${formatNumber(metaCnt)}</strong> meta</span>
           ${
-            filter.source || filter.query || selectedCategory
+            filter.source || filter.query || selectedCategory || selectedKind
               ? `<button type="button" class="btn-link" data-action="reset-filters">Reset</button>`
-              : `<span>Tap untuk detail</span>`
+              : `<span>${formatNumber(totalCount)} tampil</span>`
           }
         </div>
       </div>
@@ -487,7 +522,11 @@ export function renderNativeExportView(
   progressPct: number,
 ): string {
   const { summary } = file;
-  const cachedCount = file.disasmCache.size;
+  const validFuncSet = new Set(summary.symbols.filter((s) => !s.kind || s.kind === 'FUNC').map((s) => s.address));
+  let cachedCount = 0;
+  for (const addr of file.disasmCache.keys()) {
+    if (validFuncSet.has(addr)) cachedCount++;
+  }
   const impCount = summary.dynamic.imports.length;
   const expCount = summary.dynamic.exports.length;
   const relCount = summary.dynamic.relocCount;
@@ -536,7 +575,8 @@ export function renderNativeExportView(
       title: 'DETAIL',
       items: [
         { name: '08_relocations.md / .json / .csv', desc: `${formatNumber(relCount)} relokasi (ringkasan tipe + CSV penuh)`, size: `~${formatBytes(Math.max(2048, relCount * 60))}` },
-        { name: '09_warnings.md', desc: `Diagnostic .dynstr, field kosong, byte clamp, & cap (${summary.warnings.length}+)`, size: '~1–4 KB' },
+        { name: '09_warnings.md', desc: `Diagnostic .dynstr, DATA skip, INVALID_FUNC, fallback ditolak (${summary.warnings.length}+)`, size: '~1–4 KB' },
+        { name: '10_data_symbols.md / .json', desc: `${formatNumber(summary.classificationCounts?.data ?? 0)} simbol DATA (demangled hint, ELF type, preview)`, size: '~4–48 KB' },
       ],
     },
     {
@@ -603,6 +643,148 @@ export function renderNativeExportView(
           </button>
         </div>
       </section>
+    </div>
+  `;
+}
+
+export function renderNativeDataDetail(
+  sym: UnifiedSymbol,
+  rawBytes: Uint8Array | null,
+  xrefCount: number,
+  isInvalidFunc = false,
+): string {
+  const isZts = sym.fullName.startsWith('_ZTS');
+  const off = sym.fileOffset ?? -1;
+  let asciiPreview = '';
+  let hexDump = '';
+  const neighbors: string[] = [];
+
+  if (rawBytes && off >= 0 && off < rawBytes.length) {
+    const readLen = Math.min(Math.max(sym.size > 0 ? sym.size : 64, 16), 64, rawBytes.length - off);
+    hexDump = bytesToHexPreview(rawBytes, off, readLen);
+
+    let run = '';
+    for (let i = 0; i < Math.min(160, rawBytes.length - off); i++) {
+      const b = rawBytes[off + i];
+      if (b === 0) break;
+      if (b < 0x20 || b > 0x7e) {
+        run = '';
+        break;
+      }
+      run += String.fromCharCode(b);
+    }
+    if (run.length >= (isZts ? 2 : 4)) {
+      asciiPreview = run;
+      let pos = off + run.length + 1;
+      let guard = 0;
+      while (pos < rawBytes.length && neighbors.length < 3 && guard < 256) {
+        guard++;
+        while (pos < rawBytes.length && rawBytes[pos] === 0) pos++;
+        if (pos >= rawBytes.length) break;
+        let nb = '';
+        for (let j = 0; j < 96 && pos + j < rawBytes.length; j++) {
+          const ch = rawBytes[pos + j];
+          if (ch === 0) break;
+          if (ch < 0x20 || ch > 0x7e) {
+            nb = '';
+            break;
+          }
+          nb += String.fromCharCode(ch);
+        }
+        if (nb.length >= 3) {
+          neighbors.push(nb);
+          pos += nb.length + 1;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  const badgeCls = isInvalidFunc
+    ? 'badge badge-kind-invalid'
+    : sym.kind === 'META'
+      ? 'badge badge-kind-meta'
+      : sym.kind === 'IMPOR'
+        ? 'badge badge-kind-impor'
+        : 'badge badge-kind-data';
+
+  return `
+    <div class="detail-overlay">
+      <div class="detail-header">
+        <div class="detail-title-wrap">
+          <div class="detail-title-row">
+            <span class="${badgeCls}">${escapeHtml(sym.kind || 'DATA')}</span>
+            <span class="mono tiny muted">${formatHex(sym.address)}</span>
+          </div>
+          <div class="detail-name mono truncate">${escapeHtml(sym.fullName)}</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-h40" data-action="close-detail">Tutup</button>
+      </div>
+
+      <div class="detail-body stack-12">
+        ${
+          isInvalidFunc
+            ? `<div class="alert alert-error">
+                <span>Disassembly ditolak: ${escapeHtml(sym.kindReason || 'alamat di luar segmen PF_X atau tidak 4-byte aligned')}. Decoder fallback tidak dipanggil.</span>
+              </div>`
+            : `<div class="alert alert-info">
+                <span class="tiny">Simbol non-fungsi (${escapeHtml(sym.kind || 'DATA')}) tidak di-disasm. Menampilkan panel Data View.</span>
+              </div>`
+        }
+
+        <div class="card kv-card">
+          <div class="kv-row kv-row-col">
+            <span class="kv-k">Nama / Demangled Hint</span>
+            <span class="kv-v mono break-word tiny">${escapeHtml(sym.demangledHint || '-')}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Tipe ELF</span>
+            <span class="kv-v mono">${escapeHtml(sym.elfTypeName || '-')} · ${escapeHtml(sym.elfBind || '-')} · ${escapeHtml(sym.elfVisibility || '-')}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Section / Segmen</span>
+            <span class="kv-v mono">${escapeHtml(sym.sectionName || '-')} (${escapeHtml(sym.sectionFlags || '-')})</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">VA / File Offset</span>
+            <span class="kv-v mono">${formatHex(sym.address)} / ${off >= 0 ? formatHex(off) : '-'}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Ukuran</span>
+            <span class="kv-v mono">${formatNumber(sym.size)} byte</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Xref Kode</span>
+            <span class="kv-v mono">${xrefCount > 0 ? `${formatNumber(xrefCount)} referensi` : '(tidak ada xref kode)'}</span>
+          </div>
+        </div>
+
+        <section class="section">
+          <div class="section-heading">${isZts ? 'String Typeinfo (_ZTS*)' : asciiPreview ? 'Preview ASCII String' : 'Preview Hex Dump'}</div>
+          <div class="card card-pad-sm stack-8">
+            ${
+              asciiPreview
+                ? `<div class="mono break-word">${escapeHtml(asciiPreview)}</div>
+                   ${
+                     neighbors.length > 0
+                       ? `<div class="muted tiny">Tetangga: ${neighbors.map((n) => `<code class="mono">${escapeHtml(n)}</code>`).join(' · ')}</div>`
+                       : ''
+                   }`
+                : `<div class="mono tiny break-word">${escapeHtml(hexDump || '(tidak ada byte pada offset ini)')}</div>`
+            }
+          </div>
+        </section>
+
+        ${
+          asciiPreview && hexDump
+            ? `<section class="section">
+                <div class="section-heading">Hex Dump (maks 64 byte)</div>
+                <div class="card card-pad-sm"><div class="mono tiny break-word">${escapeHtml(hexDump)}</div></div>
+              </section>`
+            : ''
+        }
+      </div>
     </div>
   `;
 }

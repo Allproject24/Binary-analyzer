@@ -6,7 +6,7 @@ import type {
   UnifiedSymbol,
 } from '../types/elf';
 import type { ParsedElfFile } from '../elf';
-import { ptLoadOffset } from '../elf';
+import { PT_LOAD, ptLoadOffset } from '../elf';
 import { disassembleArm64 } from './capstoneBridge';
 import type { ResolvedDataValue } from '../strings/rodata';
 import {
@@ -141,28 +141,51 @@ export async function disassembleAndAnnotateBase(
   const endAddr = startAddr + declaredSize;
   const rawSize = Math.max(4, Math.min(declaredSize, maxInstructions * 4));
 
+  const makeRejected = (reason: string): DisasmFunctionResult => ({
+    fileId,
+    symbolAddress: startAddr,
+    symbolName: symbol.fullName,
+    pkgName: symbol.pkgName,
+    sourceFile: symbol.sourceFile,
+    lineStart: symbol.lineStart,
+    lineEnd: symbol.lineEnd,
+    endAddress: endAddr,
+    size: symbol.size,
+    insnCount: 0,
+    engine: 'fallback',
+    instructions: [],
+    stringsXref: [],
+    callers: knownCallers,
+    callees: knownCallees,
+    warnings: [reason],
+  });
+
+  if (symbol.kind && symbol.kind !== 'FUNC') {
+    return makeRejected(
+      `Simbol ${symbol.fullName} berklasifikasi ${symbol.kind} (${symbol.kindReason || 'bukan fungsi valid'}); disassembly ditolak (tanpa fallback).`,
+    );
+  }
+
+  const inExecSegment = elf.programHeaders.some(
+    (ph) => ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && startAddr >= ph.vaddr && startAddr < ph.vaddr + ph.memsz,
+  );
+  if (!inExecSegment) {
+    return makeRejected(
+      `Alamat 0x${startAddr.toString(16)} berada di luar segmen executable (PT_LOAD PF_X); disassembly ditolak (tanpa fallback).`,
+    );
+  }
+
+  if (startAddr % 4 !== 0) {
+    return makeRejected(
+      `Alamat 0x${startAddr.toString(16)} tidak 4-byte aligned untuk ${elf.header.eMachineName}; disassembly ditolak (tanpa fallback).`,
+    );
+  }
+
   const loc = ptLoadOffset(startAddr, elf.programHeaders);
   if (loc === null || loc.offset >= elf.bytes.length) {
-    return {
-      fileId,
-      symbolAddress: startAddr,
-      symbolName: symbol.fullName,
-      pkgName: symbol.pkgName,
-      sourceFile: symbol.sourceFile,
-      lineStart: symbol.lineStart,
-      lineEnd: symbol.lineEnd,
-      endAddress: endAddr,
-      size: symbol.size,
-      insnCount: 0,
-      engine: 'fallback',
-      instructions: [],
-      stringsXref: [],
-      callers: knownCallers,
-      callees: knownCallees,
-      warnings: [
-        `Alamat 0x${startAddr.toString(16)} tidak berada di segmen PT_LOAD mana pun (p_filesz).`,
-      ],
-    };
+    return makeRejected(
+      `Alamat 0x${startAddr.toString(16)} tidak berada di segmen PT_LOAD mana pun (p_filesz).`,
+    );
   }
 
   const fileOffset = loc.offset;

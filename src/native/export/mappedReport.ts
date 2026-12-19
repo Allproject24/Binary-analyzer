@@ -193,6 +193,26 @@ export interface MappedAnalysisJson {
     total: number;
     byType: Record<string, number>;
   };
+  dataSymbols?: Array<{
+    name: string;
+    demangledHint: string | null;
+    elfType: string;
+    section: string;
+    addr: string;
+    offset: string | null;
+    size: number;
+    preview: string;
+  }>;
+  classificationCounts?: {
+    func: number;
+    data: number;
+    impor: number;
+    meta: number;
+    invalidFunc: number;
+    sttFuncCount: number;
+    dataSkippedDisasm: number;
+    fallbackRejected: number;
+  };
   warnings: string[];
 }
 
@@ -374,10 +394,11 @@ export function buildMappedAnalysis(
   }
 
   // Functions (capped at 2,000 priority functions)
+  const validFuncSymbols = summary.symbols.filter((s) => !s.kind || s.kind === 'FUNC');
   const symByAddr = new Map<number, UnifiedSymbol>();
-  for (const s of summary.symbols) symByAddr.set(s.address, s);
+  for (const s of validFuncSymbols) symByAddr.set(s.address, s);
 
-  const rankedFuncs = summary.symbols
+  const rankedFuncs = validFuncSymbols
     .map((sym) => {
       const refStrings = refStringsByFuncAddr.get(sym.address) ?? [];
       const calleeAddrs = summary.callGraph.callees[sym.address] ?? [];
@@ -446,6 +467,19 @@ export function buildMappedAnalysis(
       total: d.relocCount,
       byType,
     },
+    dataSymbols: summary.symbols
+      .filter((s) => s.kind === 'DATA')
+      .map((s) => ({
+        name: s.fullName,
+        demangledHint: s.demangledHint ?? null,
+        elfType: s.elfTypeName ?? 'STT_NOTYPE',
+        section: s.sectionName ?? '-',
+        addr: formatHex(s.address),
+        offset: s.fileOffset !== undefined && s.fileOffset >= 0 ? formatHex(s.fileOffset) : null,
+        size: s.size,
+        preview: s.preview ?? '',
+      })),
+    classificationCounts: summary.classificationCounts,
     warnings,
   };
 }

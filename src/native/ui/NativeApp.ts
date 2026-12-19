@@ -33,6 +33,7 @@ import {
 } from './findInFileView';
 import {
   buildNativeModeBadge,
+  renderNativeDataDetail,
   renderNativeExportView,
   renderNativeImpExpView,
   renderNativeOverview,
@@ -102,6 +103,8 @@ export class NativeApp {
   private renderedCount = 0;
   private isDisasmLoading = false;
   private selectedCategory = '';
+  private selectedKind = '';
+  private dataDetailSym: UnifiedSymbol | null = null;
   private symbolizeInput = '';
   private symbolizeHits: SymbolizeHit[] = [];
   private symbolizeSearched = false;
@@ -173,6 +176,7 @@ export class NativeApp {
         0,
         this.host.getFileCount(),
         this.selectedCategory,
+        this.selectedKind,
       );
     }
     if (this.activeTab === 'strings') {
@@ -208,6 +212,18 @@ export class NativeApp {
       }
     }
     if (!this.detailOpen) return '';
+    if (this.dataDetailSym) {
+      const buf = this.host.getRawBytes(this.file.fileId);
+      const bytes = buf ? new Uint8Array(buf) : null;
+      const xrefEntry = this.xrefByAddr.get(this.dataDetailSym.address);
+      const xrefCount = xrefEntry ? xrefEntry.functions.length : 0;
+      return renderNativeDataDetail(
+        this.dataDetailSym,
+        bytes,
+        xrefCount,
+        this.dataDetailSym.kind === 'INVALID_FUNC',
+      );
+    }
     return renderDetailView(
       this.file.lastDisasm,
       this.isDisasmLoading,
@@ -234,6 +250,7 @@ export class NativeApp {
 
   closeDetail(): void {
     this.detailOpen = false;
+    this.dataDetailSym = null;
     this.findState.detailOpen = false;
   }
 
@@ -243,6 +260,14 @@ export class NativeApp {
     if (sym) this.file.selectedSymbol = sym;
     this.detailHint = sym;
     this.detailOpen = true;
+
+    if (sym && sym.kind && sym.kind !== 'FUNC') {
+      this.dataDetailSym = sym;
+      this.isDisasmLoading = false;
+      this.host.renderAll();
+      return;
+    }
+    this.dataDetailSym = null;
 
     const cached = this.file.disasmCache.get(addr);
     if (cached) {
@@ -384,6 +409,15 @@ export class NativeApp {
         if (scroller) scroller.scrollTop = 0;
         return true;
       }
+      case 'chip-kind': {
+        const k = el.dataset.kind ?? '';
+        this.selectedKind = this.selectedKind === k ? '' : k;
+        this.file.filter.kind = this.selectedKind;
+        this.host.renderAll();
+        const scroller = document.getElementById('main-scroll');
+        if (scroller) scroller.scrollTop = 0;
+        return true;
+      }
       case 'chip-category': {
         const cat = el.dataset.category ?? '';
         this.selectedCategory = this.selectedCategory === cat ? '' : cat;
@@ -412,7 +446,9 @@ export class NativeApp {
       case 'reset-filters': {
         this.file.filter.query = '';
         this.file.filter.source = '';
+        this.file.filter.kind = '';
         this.selectedCategory = '';
+        this.selectedKind = '';
         this.host.renderAll();
         return true;
       }
@@ -657,6 +693,11 @@ export class NativeApp {
 
     return this.file.summary.symbols.filter((s) => {
       if (srcFilter && s.source !== srcFilter) return false;
+      if (this.selectedKind) {
+        if (this.selectedKind === 'FUNC' && s.kind !== 'FUNC') return false;
+        if (this.selectedKind === 'DATA' && s.kind !== 'DATA') return false;
+        if (this.selectedKind === 'IMPOR' && s.kind !== 'IMPOR') return false;
+      }
       if (this.selectedCategory && !symbolMatchesCategory(s.funcName, this.selectedCategory)) return false;
       if (!q) return true;
       if (s.fullName.toLowerCase().includes(q)) return true;
@@ -742,11 +783,62 @@ export class NativeApp {
     for (let i = start; i < end; i++) {
       const { sym, fileId, fileName } = getSymbolDisplayData(this.loadedItems[i]);
       const isSelected = this.file.selectedSymbol?.address === sym.address && !fileId;
-      frag.appendChild(createSymbolRowElement(sym, isSelected, fileId, fileName));
+      frag.appendChild(this.createNativeSymbolRow(sym, isSelected, fileId, fileName));
     }
     listEl.appendChild(frag);
     this.renderedCount = end;
     this.updateSymbolsFooter(this.renderedCount, total);
+  }
+
+  private createNativeSymbolRow(
+    sym: UnifiedSymbol,
+    isSelected: boolean,
+    fileId?: string,
+    fileName?: string,
+  ): HTMLButtonElement {
+    const btn = createSymbolRowElement(sym, isSelected, fileId, fileName);
+    const kind = sym.kind ?? 'FUNC';
+    const badgeCls =
+      kind === 'FUNC'
+        ? 'badge badge-kind-func'
+        : kind === 'DATA'
+          ? 'badge badge-kind-data'
+          : kind === 'IMPOR'
+            ? 'badge badge-kind-impor'
+            : kind === 'INVALID_FUNC'
+              ? 'badge badge-kind-invalid'
+              : 'badge badge-kind-meta';
+
+    const line1 = btn.querySelector('.sym-line1');
+    if (line1) {
+      const kBadge = document.createElement('span');
+      kBadge.className = badgeCls;
+      kBadge.textContent = kind;
+      line1.appendChild(kBadge);
+    }
+
+    const metaEl = btn.querySelector('.sym-meta');
+    if (metaEl) {
+      if (kind === 'DATA') {
+        const prev = sym.preview
+          ? sym.previewIsAscii
+            ? `"${sym.preview.slice(0, 32)}"`
+            : sym.preview.slice(0, 24)
+          : '';
+        metaEl.textContent = prev ? `${sym.size}B · ${prev}` : `${sym.size}B`;
+      } else if (kind === 'FUNC') {
+        const cached = this.file.disasmCache.get(sym.address);
+        metaEl.textContent = cached
+          ? `${sym.size}B · ${cached.insnCount}i`
+          : `${sym.size}B · belum disasm`;
+      } else if (kind === 'INVALID_FUNC') {
+        metaEl.textContent = `${sym.size}B · non-exec`;
+      } else {
+        metaEl.textContent = `${sym.size}B`;
+      }
+    }
+
+    return btn;
   }
 
   private updateSymbolsFooter(shown: number, total: number): void {
@@ -820,16 +912,23 @@ export class NativeApp {
   private async handleExportNativeZip(): Promise<void> {
     this.host.setBusy(true, 'Menyiapkan disassembly native batch…', 10);
     try {
-      const addrSet = new Set<number>(this.file.disasmCache.keys());
+      const validFuncAddrs = new Set(
+        this.file.summary.symbols.filter((s) => s.kind === 'FUNC').map((s) => s.address),
+      );
+      const addrSet = new Set<number>();
+      for (const addr of this.file.disasmCache.keys()) {
+        if (validFuncAddrs.has(addr)) addrSet.add(addr);
+      }
       for (const s of this.file.summary.symbols) {
         if (addrSet.size >= 100) break;
-        if ((s.source === 'dynsym' || s.source === 'symtab') && s.size >= 16) {
+        if (s.kind === 'FUNC' && (s.source === 'dynsym' || s.source === 'symtab') && s.size >= 16) {
           addrSet.add(s.address);
         }
       }
       if (addrSet.size === 0) {
-        for (const s of this.file.summary.symbols.slice(0, 60)) {
-          addrSet.add(s.address);
+        for (const s of this.file.summary.symbols) {
+          if (addrSet.size >= 60) break;
+          if (s.kind === 'FUNC') addrSet.add(s.address);
         }
       }
 

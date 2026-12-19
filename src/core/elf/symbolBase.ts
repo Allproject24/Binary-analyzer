@@ -12,6 +12,47 @@ export interface RawSymbol {
   sourceFile?: string;
   lineStart?: number;
   lineEnd?: number;
+  elfType?: number;
+  elfTypeName?: string;
+  elfBind?: string;
+  elfVisibility?: string;
+  shndx?: number;
+}
+
+const ST_TYPE_NAMES: Record<number, string> = {
+  0: 'STT_NOTYPE',
+  1: 'STT_OBJECT',
+  2: 'STT_FUNC',
+  3: 'STT_SECTION',
+  4: 'STT_FILE',
+  5: 'STT_COMMON',
+  6: 'STT_TLS',
+  10: 'STT_GNU_IFUNC',
+};
+
+const ST_BIND_NAMES: Record<number, string> = {
+  0: 'LOCAL',
+  1: 'GLOBAL',
+  2: 'WEAK',
+};
+
+const ST_VIS_NAMES: Record<number, string> = {
+  0: 'DEFAULT',
+  1: 'INTERNAL',
+  2: 'HIDDEN',
+  3: 'PROTECTED',
+};
+
+export function elfSymTypeName(t: number): string {
+  return ST_TYPE_NAMES[t] ?? `STT_${t}`;
+}
+
+export function elfSymBindName(b: number): string {
+  return ST_BIND_NAMES[b] ?? `STB_${b}`;
+}
+
+export function elfSymVisName(v: number): string {
+  return ST_VIS_NAMES[v] ?? `STV_${v}`;
 }
 
 export interface NameSplitter {
@@ -23,6 +64,7 @@ export function parseElfSymTable(
   secType: number,
   source: SymbolSource,
   splitName?: NameSplitter,
+  opts?: { includeAllTypes?: boolean },
 ): RawSymbol[] {
   const out: RawSymbol[] = [];
   const le = elf.header.littleEndian;
@@ -43,11 +85,14 @@ export function parseElfSymTable(
       const stName = view.getUint32(off, le);
       const stInfo = bytes[off + 4];
       const stType = stInfo & 0x0f;
+      const stBind = stInfo >> 4;
+      const stOther = bytes[off + 5] & 0x03;
+      const stShndx = view.getUint16(off + 6, le);
       const stValue = safeToNumber(view.getBigUint64(off + 8, le));
       const stSize = safeToNumber(view.getBigUint64(off + 16, le));
 
       if (stValue === 0) continue;
-      if (stType !== 2 && stType !== 0 && stType !== 10) continue;
+      if (!opts?.includeAllTypes && stType !== 2 && stType !== 0 && stType !== 10) continue;
 
       const name = readCString(bytes, strSec.offset + stName, 512);
       if (!name) continue;
@@ -63,6 +108,11 @@ export function parseElfSymTable(
         pkgName: split.pkgName,
         funcName: split.funcName,
         source,
+        elfType: stType,
+        elfTypeName: elfSymTypeName(stType),
+        elfBind: elfSymBindName(stBind),
+        elfVisibility: elfSymVisName(stOther),
+        shndx: stShndx,
       });
     }
   }
@@ -276,6 +326,11 @@ export function mergeSymbolsBase(
         sourceFile: raw.sourceFile || prev.best.sourceFile,
         lineStart: raw.lineStart || prev.best.lineStart,
         lineEnd: raw.lineEnd || prev.best.lineEnd,
+        elfType: raw.elfType ?? prev.best.elfType,
+        elfTypeName: raw.elfTypeName ?? prev.best.elfTypeName,
+        elfBind: raw.elfBind ?? prev.best.elfBind,
+        elfVisibility: raw.elfVisibility ?? prev.best.elfVisibility,
+        shndx: raw.shndx ?? prev.best.shndx,
       };
     } else if (
       (priority[raw.source] ?? 0) === (priority[prev.best.source] ?? 0) &&
@@ -338,6 +393,11 @@ export function mergeSymbolsBase(
       sourceFile: item.best.sourceFile ?? '',
       lineStart: item.best.lineStart ?? 0,
       lineEnd: item.best.lineEnd ?? 0,
+      elfType: item.best.elfType,
+      elfTypeName: item.best.elfTypeName,
+      elfBind: item.best.elfBind,
+      elfVisibility: item.best.elfVisibility,
+      shndx: item.best.shndx,
     };
 
     symbols.push(unified);

@@ -18,6 +18,10 @@ import {
   type ImportResolver,
 } from './parsers/dynamicInfo';
 import { mergeNativeSymbols } from './parsers/nativeSymbols';
+import {
+  classifyAndAnnotateNativeSymbols,
+  guardDisasmAddress,
+} from './parsers/symbolClassifier';
 import { extractRawStrings } from './parsers/rawStrings';
 import { buildNativeXrefAndCallGraph } from './parsers/nativeXref';
 import { disassembleAndAnnotateNativeFunction } from './disasm/nativeAnnotator';
@@ -83,13 +87,23 @@ export async function analyzeNativeFile(
     }
   }
 
+  onProgress('Mengklasifikasikan simbol FUNC/DATA/IMPOR/META…', 88);
+  const classified = classifyAndAnnotateNativeSymbols(
+    elf,
+    merged.symbols,
+    dynParse.info.imports.length,
+  );
+  const validFuncSymbols = merged.symbols.filter((s) => s.kind === 'FUNC');
+  const validFuncByAddr = new Map<number, UnifiedSymbol>();
+  for (const s of validFuncSymbols) validFuncByAddr.set(s.address, s);
+
   onProgress('Mengekstrak raw string (GNU strings -n 4)…', 92);
   const rawStrRes = extractRawStrings(elf);
 
   const xrefIdx = buildNativeXrefAndCallGraph(
     elf,
-    merged.symbols,
-    merged.symbolByAddr,
+    validFuncSymbols,
+    validFuncByAddr,
     new Set(importResolver.byPlt.keys()),
   );
   applyCallSites(dynParse.info, importResolver, xrefIdx.pltCallCounts);
@@ -100,6 +114,30 @@ export async function analyzeNativeFile(
   }
 
   const warnings = [...elf.warnings, ...dynParse.info.warnings];
+  if (classified.counts.dataSkippedDisasm > 0) {
+    warnings.push(
+      `${classified.counts.dataSkippedDisasm} simbol DATA dilewati dari disassembly/callgraph.`,
+    );
+  }
+  if (classified.counts.invalidFunc > 0) {
+    const sample = classified.invalidFuncs
+      .slice(0, 5)
+      .map((s) => `${s.fullName}@0x${s.address.toString(16)} (${s.kindReason})`)
+      .join(', ');
+    warnings.push(
+      `${classified.counts.invalidFunc} simbol INVALID_FUNC (di luar PF_X atau non-4-byte-aligned) ditolak disasm: ${sample}${classified.counts.invalidFunc > 5 ? ', ...' : ''}.`,
+    );
+  }
+  if (classified.counts.fallbackRejected > 0) {
+    warnings.push(
+      `${classified.counts.fallbackRejected} kandidat fallback decode ditolak karena bukan FUNC valid di segmen PF_X aligned.`,
+    );
+  }
+  if (classified.counts.sttFuncCount === 0) {
+    warnings.push(
+      'Tidak ada simbol STT_FUNC terdeteksi; kode internal mungkin hanya dapat dijangkau lewat callgraph/PLT/unwind/bl-target.',
+    );
+  }
   const elapsedMs = Math.round(performance.now() - t0);
 
   const summary: NativeAnalysisSummary = {
@@ -121,6 +159,7 @@ export async function analyzeNativeFile(
     stringsCount: rawStrRes.entries.length,
     rawStrings: rawStrRes.entries,
     rawStringsTotalFound: rawStrRes.totalFound,
+    classificationCounts: classified.counts,
   };
 
   nativeFiles.set(fileId, {
@@ -129,7 +168,7 @@ export async function analyzeNativeFile(
     elf,
     summary,
     symbolByAddr: merged.symbolByAddr,
-    resolver: new SymbolResolver(merged.symbols, merged.symbolByAddr),
+    resolver: new SymbolResolver(validFuncSymbols, validFuncByAddr),
     xrefByAddr,
     imports: importResolver,
   });
@@ -150,6 +189,31 @@ export async function disasmNativeFunction(
     ctx.symbolByAddr.get(symbolAddress) ?? ctx.resolver.resolve(symbolAddress)?.symbol;
   if (!sym) {
     throw new Error(`Simbol native pada alamat 0x${symbolAddress.toString(16)} tidak ditemukan.`);
+  }
+
+  const guard = guardDisasmAddress(ctx.elf, sym.address, sym);
+  if (!guard.ok) {
+    if (ctx.summary.classificationCounts) {
+      ctx.summary.classificationCounts.fallbackRejected++;
+    }
+    return {
+      fileId,
+      symbolAddress: sym.address,
+      symbolName: sym.fullName,
+      pkgName: sym.pkgName,
+      sourceFile: sym.sourceFile,
+      lineStart: sym.lineStart,
+      lineEnd: sym.lineEnd,
+      endAddress: sym.endAddress,
+      size: sym.size,
+      insnCount: 0,
+      engine: 'fallback',
+      instructions: [],
+      stringsXref: [],
+      callers: [],
+      callees: [],
+      warnings: [guard.reason],
+    };
   }
 
   const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.resolver);
@@ -188,6 +252,8 @@ export async function disasmNativeBatch(
     const addr = addresses[i];
     const sym = ctx.symbolByAddr.get(addr);
     if (!sym) continue;
+    const guard = guardDisasmAddress(ctx.elf, sym.address, sym);
+    if (!guard.ok) continue;
 
     const remaining = Math.max(16, maxTotalInstructions - totalInsns);
     const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.resolver);

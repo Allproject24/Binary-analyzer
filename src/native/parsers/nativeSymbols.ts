@@ -26,13 +26,24 @@ export function mergeNativeSymbols(elf: ParsedElfFile, dynamicExports: ExportEnt
 } {
   const raw: RawSymbol[] = [];
 
-  for (const sym of parseElfSymTable(elf, SHT_SYMTAB, 'symtab')) raw.push(sym);
-  for (const sym of parseElfSymTable(elf, SHT_DYNSYM, 'dynsym')) raw.push(sym);
+  for (const sym of parseElfSymTable(elf, SHT_SYMTAB, 'symtab', undefined, { includeAllTypes: true })) raw.push(sym);
+  for (const sym of parseElfSymTable(elf, SHT_DYNSYM, 'dynsym', undefined, { includeAllTypes: true })) raw.push(sym);
   // Fallback PT_DYNAMIC: bila section header .dynsym tidak ada (stripped/minimal), pakai ekspor dari DT_SYMTAB.
   const seenDyn = new Set<number>(raw.filter((r) => r.source === 'dynsym').map((r) => r.address));
   for (const exp of dynamicExports) {
     if (exp.address > 0 && !seenDyn.has(exp.address)) {
       seenDyn.add(exp.address);
+      const elfTypeMap: Record<string, number> = {
+        NOTYPE: 0,
+        OBJECT: 1,
+        FUNC: 2,
+        SECTION: 3,
+        FILE: 4,
+        COMMON: 5,
+        TLS: 6,
+        IFUNC: 10,
+      };
+      const mappedType = elfTypeMap[exp.type.toUpperCase()];
       raw.push({
         address: exp.address,
         endAddress: exp.size > 0 ? exp.address + exp.size : exp.address,
@@ -40,6 +51,10 @@ export function mergeNativeSymbols(elf: ParsedElfFile, dynamicExports: ExportEnt
         pkgName: 'dynsym',
         funcName: exp.name,
         source: 'dynsym',
+        elfType: mappedType,
+        elfTypeName: mappedType !== undefined ? `STT_${exp.type.toUpperCase()}` : exp.type,
+        elfBind: exp.binding,
+        elfVisibility: exp.visibility,
       });
     }
   }

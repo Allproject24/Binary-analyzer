@@ -1,4 +1,5 @@
 import type { RawStringEntry } from './parsers/rawStrings';
+import type { SymbolClassificationCounts } from './parsers/symbolClassifier';
 import type {
   BaseAnalysisSummary,
   DisasmFunctionResult,
@@ -79,6 +80,7 @@ export interface NativeAnalysisSummary extends BaseAnalysisSummary {
   sourceCounts: Record<NativeSymbolSource, number>;
   rawStrings: RawStringEntry[];
   rawStringsTotalFound: number;
+  classificationCounts?: SymbolClassificationCounts;
 }
 
 export interface NativeActiveFileState {
