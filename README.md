@@ -66,3 +66,10 @@ Hasil build statis tersimpan di folder `dist/`.
    ```
 
 `vercel.json` sudah menyertakan header cache `max-age=0, must-revalidate` untuk `/sw.js`, cache immutable untuk `/assets/*`, serta security headers (`nosniff`, `DENY`, `no-referrer`, `COOP`, `COEP`).
+
+## Tahap 2A — dukungan .so native
+
+- Parser hybrid: DT_* via PT_DYNAMIC bila section header hilang (SONAME, build-id, `.note.android.ident`).
+- Relokasi AArch64: `.rela.dyn`, `.rela.plt`, `.rel.dyn`, Android packed (APS2), dan RELR.
+- Stub PLT dikenali lewat Capstone detail (hanya rentang `.plt`) lalu dipetakan PLT -> GOT -> relokasi -> impor; `bl` ke PLT dianotasi `nama@lib`.
+- Panel "Impor/Ekspor" di tab Ringkasan; ZIP ekspor menambah `imports.csv`, `exports.csv`, `relocations.csv`, `summary_extra.json`.

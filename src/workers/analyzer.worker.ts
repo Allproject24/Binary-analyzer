@@ -14,6 +14,12 @@ import { parseGoBuildInfo } from '../parsers/goBuildInfo';
 import { parseGopclntab } from '../parsers/gopclntab';
 import { mergeAndGroupSymbols } from '../parsers/symbols';
 import { buildBinaryXrefAndCallGraph } from '../parsers/xrefIndex';
+import {
+  applyCallSites,
+  detectPltStubs,
+  parseDynamicInfo,
+  type ImportResolver,
+} from '../parsers/dynamicInfo';
 import { ensureDisasmEngine } from '../disasm/capstoneBridge';
 import { disassembleAndAnnotateFunction } from '../disasm/annotator';
 import { extractStringsIndex } from '../disasm/strings';
@@ -27,6 +33,7 @@ interface WorkerFileContext {
   symbolByAddr: Map<number, UnifiedSymbol>;
   resolver: SymbolResolver;
   xrefByAddr: Map<number, StringXrefGroupEntry>;
+  imports: ImportResolver;
 }
 
 const files = new Map<string, WorkerFileContext>();
@@ -81,6 +88,13 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
 
       const elf = await parseElfBuffer(req.buffer);
 
+      // Tahap 2A: DT_*/relokasi/dynsym (O(n) ringan, tanpa decode instruksi).
+      const dynParse = parseDynamicInfo(elf);
+      if (!elf.header.soname && dynParse.info.soname) elf.header.soname = dynParse.info.soname;
+      if (elf.header.dtNeeded.length === 0 && dynParse.info.needed.length > 0) {
+        elf.header.dtNeeded = dynParse.info.needed;
+      }
+
       post({
         type: 'PROGRESS',
         requestId: req.requestId,
@@ -117,19 +131,32 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
       });
       // Capstone detail API harus siap (async) sebelum pemindaian xref yang sinkron.
       await ensureDisasmEngine();
+
+      // Stub PLT: decode Capstone hanya di sekitar .plt (bukan seluruh .text).
+      const importResolver = detectPltStubs(elf, dynParse);
+      for (const ref of importResolver.byPlt.values()) {
+        const sym = merged.symbolByAddr.get(ref.pltAddr);
+        if (sym && (sym.source === 'plt' || sym.source === 'bl-target' || sym.source === 'unwind')) {
+          sym.fullName = ref.label;
+          sym.funcName = ref.label;
+        }
+      }
+
       const xrefIdx = buildBinaryXrefAndCallGraph(
         elf,
         merged.symbols,
         merged.symbolByAddr,
         buildInfo.mainPath,
+        new Set(importResolver.byPlt.keys()),
       );
+      applyCallSites(dynParse.info, importResolver, xrefIdx.pltCallCounts);
 
       const xrefByAddr = new Map<number, StringXrefGroupEntry>();
       for (const entry of xrefIdx.stringXrefGroups) {
         xrefByAddr.set(entry.addr, entry);
       }
 
-      const warnings = [...elf.warnings, ...pclntab.warnings];
+      const warnings = [...elf.warnings, ...pclntab.warnings, ...dynParse.info.warnings];
       const elapsedMs = Math.round(performance.now() - t0);
 
       const summary: AnalysisSummary = {
@@ -150,6 +177,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         warnings,
         disasmEngine: 'pending',
         stringsCount: xrefIdx.stringXrefGroups.length,
+        dynamic: dynParse.info,
       };
 
       files.set(req.fileId, {
@@ -160,6 +188,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         symbolByAddr: merged.symbolByAddr,
         resolver: new SymbolResolver(merged.symbols, merged.symbolByAddr),
         xrefByAddr,
+        imports: importResolver,
       });
 
       post({
@@ -202,6 +231,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
           callers,
           callees,
           ctx.resolver,
+          ctx.imports,
         ),
         sym,
       );
@@ -245,6 +275,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
           callers,
           callees,
           ctx.resolver,
+          ctx.imports,
         );
         results.push(withSourceMeta(res, sym));
         totalInsns += res.insnCount;

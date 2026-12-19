@@ -7,6 +7,7 @@ import type {
   UnifiedSymbol,
 } from '../types/elf';
 import { formatHex } from '../ui/format';
+import { RELOC_SECTION_NAMES, relocTypeName } from '../parsers/dynamicInfo';
 
 function csvEscape(value: string | number): string {
   const s = String(value);
@@ -137,6 +138,84 @@ function buildPackageAsmStub(
   }
 
   return lines.join('\n');
+}
+
+function buildImportsCsv(summary: AnalysisSummary): string {
+  const lines = ['name,version,library,library_source,label,symbol_index,got_addr,plt_addr,call_sites,binding,type'];
+  for (const i of summary.dynamic.imports) {
+    lines.push(
+      [
+        csvEscape(i.name),
+        csvEscape(i.version),
+        csvEscape(i.library),
+        i.libSource,
+        csvEscape(i.label),
+        i.symbolIndex,
+        i.gotAddr ? formatHex(i.gotAddr) : '',
+        i.pltAddr ? formatHex(i.pltAddr) : '',
+        i.callSites,
+        i.binding,
+        i.type,
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function buildExportsCsv(summary: AnalysisSummary): string {
+  const lines = ['name,address,size,binding,visibility,type,version'];
+  for (const e of summary.dynamic.exports) {
+    lines.push(
+      [csvEscape(e.name), formatHex(e.address), e.size, e.binding, e.visibility, e.type, csvEscape(e.version)].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function buildRelocationsCsv(summary: AnalysisSummary): string {
+  const t = summary.dynamic.relocations;
+  const names = summary.dynamic.symNames;
+  const lines = ['offset,type,type_name,symbol_index,symbol_name,addend,target_vaddr,source'];
+  for (let i = 0; i < t.count; i++) {
+    const sym = t.symbolIndex[i];
+    lines.push(
+      [
+        formatHex(t.offset[i]),
+        t.type[i],
+        relocTypeName(t.type[i]),
+        sym,
+        sym > 0 ? csvEscape(names[sym] ?? '') : '',
+        t.addend[i],
+        t.targetVaddr[i] ? formatHex(t.targetVaddr[i]) : '',
+        RELOC_SECTION_NAMES[t.section[i]] ?? '',
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function buildSummaryExtraJson(summary: AnalysisSummary) {
+  const d = summary.dynamic;
+  return {
+    soname: d.soname ?? summary.header.soname,
+    buildId: d.buildId || null,
+    ndk: d.android
+      ? { version: d.android.ndkVersion, build: d.android.ndkBuild, apiLevel: d.android.apiLevel }
+      : null,
+    abi: d.abi,
+    parseSource: d.source,
+    needed: d.needed,
+    relocations: {
+      total: d.relocCount,
+      bySection: d.relocBySection,
+      androidPacked: d.usedApackedRelocs,
+    },
+    imports: d.imports.length,
+    exports: d.exports.length,
+    pltStubs: d.pltStubCount,
+    importsWithCallSites: d.imports.filter((i) => i.callSites > 0).length,
+    warnings: d.warnings,
+  };
 }
 
 function buildSymbolsCsv(summary: AnalysisSummary): string {
@@ -406,6 +485,10 @@ export async function generateExportZip(
 
   zip.file('report.json', JSON.stringify(report, null, 2));
   zip.file('symbols.csv', buildSymbolsCsv(summary));
+  zip.file('imports.csv', buildImportsCsv(summary));
+  zip.file('exports.csv', buildExportsCsv(summary));
+  zip.file('relocations.csv', buildRelocationsCsv(summary));
+  zip.file('summary_extra.json', JSON.stringify(buildSummaryExtraJson(summary), null, 2));
   zip.file('strings_xref.json', JSON.stringify(stringsXrefFull, null, 2));
   zip.file('callgraph.json', JSON.stringify(callGraphJson, null, 2));
   zip.file('packages.json', JSON.stringify(packagesJson, null, 2));

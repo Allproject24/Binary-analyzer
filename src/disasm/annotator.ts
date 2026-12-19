@@ -21,6 +21,7 @@ import {
   type Sem,
 } from './regtrack';
 import { SymbolResolver } from './symbolResolver';
+import type { ImportResolver } from '../parsers/dynamicInfo';
 
 function parseHexImmediate(token: string): number | null {
   const cleaned = token.trim().replace(/^#/, '');
@@ -143,6 +144,7 @@ export async function disassembleAndAnnotateFunction(
   knownCallers: CallGraphRef[] = [],
   knownCallees: CallGraphRef[] = [],
   resolverIn?: SymbolResolver,
+  imports?: ImportResolver,
 ): Promise<DisasmFunctionResult> {
   const resolver =
     resolverIn ?? new SymbolResolver(Array.from(symbolByAddr.values()), symbolByAddr);
@@ -320,7 +322,13 @@ export async function disassembleAndAnnotateFunction(
 
     if (sem.k === 'branch') {
       const target = sem.target;
-      if (target !== null) {
+      const impRef = target !== null && imports ? imports.byPlt.get(target) : undefined;
+      if (impRef && target !== null) {
+        // bl/b ke stub PLT: tampilkan nama impor (name@lib).
+        targetAddr = target;
+        annotation = `→ ${impRef.label}`;
+        targetSymbol = impRef.label;
+      } else if (target !== null) {
         targetAddr = target;
         const internal = sem.mn !== 'bl' && target >= startAddr && target < endAddr;
         if (internal) {
@@ -363,7 +371,12 @@ export async function disassembleAndAnnotateFunction(
       const prev = live(sem.rn, insn.address);
       if (prev && sem.imm !== null && sem.rd !== null) {
         const fullAddr = prev.value + sem.imm;
-        applyString(fullAddr, recordString(fullAddr, insn.address, lenFor(sem.rd)), 'add');
+        const gotRef = imports?.byGot.get(fullAddr);
+        if (gotRef) {
+          annotation = `0x${fullAddr.toString(16)} &got(${gotRef.label})`;
+        } else {
+          applyString(fullAddr, recordString(fullAddr, insn.address, lenFor(sem.rd)), 'add');
+        }
         // Pertahankan origin ADRP agar jendela 64 byte tetap terhitung dari ADRP.
         newTracked = { reg: sem.rd, value: fullAddr, originPc: prev.originPc };
       }
@@ -371,7 +384,12 @@ export async function disassembleAndAnnotateFunction(
       const prev = live(sem.base, insn.address);
       if (prev && sem.off !== null) {
         const fullAddr = prev.value + sem.off;
-        applyString(fullAddr, recordString(fullAddr, insn.address), 'ldr');
+        const gotRef = imports?.byGot.get(fullAddr);
+        if (gotRef) {
+          annotation = `got(${gotRef.label})`;
+        } else {
+          applyString(fullAddr, recordString(fullAddr, insn.address), 'ldr');
+        }
       }
     } else if (sem.k === 'ldrlit') {
       if (sem.target !== null) {

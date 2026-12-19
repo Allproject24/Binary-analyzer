@@ -1366,3 +1366,11 @@ html, body, #app { touch-action: pan-x pan-y; }
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
+
+/* Tahap 2A: panel Impor/Ekspor (minimal) */
+.dyn-panel > summary { cursor: pointer; font-weight: 600; }
+.dyn-block { margin-top: 10px; }
+.dyn-scroll { overflow: auto; max-height: 50vh; max-width: 100%; }
+.dyn-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.dyn-table th, .dyn-table td { padding: 4px 8px; text-align: left; white-space: nowrap; border-bottom: 1px solid rgba(128, 128, 128, 0.2); }
+.dyn-table th { position: sticky; top: 0; background: inherit; font-weight: 600; }

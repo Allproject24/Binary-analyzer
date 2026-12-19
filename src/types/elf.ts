@@ -209,6 +209,71 @@ export interface DisasmFunctionResult {
   warnings: string[];
 }
 
+/** Relokasi dalam bentuk struct-of-arrays (hemat memori untuk jutaan entri APS2). */
+export interface RelocationTable {
+  count: number;
+  offset: Float64Array;
+  type: Uint16Array;
+  symbolIndex: Uint32Array;
+  addend: Float64Array;
+  /** Alamat target ter-resolve (RELATIVE = addend; lainnya = nilai simbol + addend; 0 bila impor/tak terdefinisi). */
+  targetVaddr: Float64Array;
+  /** Indeks ke RELOC_SECTION_NAMES. */
+  section: Uint8Array;
+}
+
+export interface ImportEntry {
+  name: string;
+  version: string;
+  library: string;
+  libSource: 'verneed' | 'heuristic' | 'none';
+  /** name@lib (atau name bila library tidak diketahui). */
+  label: string;
+  symbolIndex: number;
+  gotAddr: number;
+  pltAddr: number;
+  /** Jumlah bl/b ke stub PLT pada rentang yang dipindai fase 1 (batas scan xref berlaku). */
+  callSites: number;
+  binding: string;
+  type: string;
+}
+
+export interface ExportEntry {
+  name: string;
+  address: number;
+  size: number;
+  binding: string;
+  visibility: string;
+  type: string;
+  version: string;
+}
+
+export interface AndroidIdent {
+  apiLevel: number;
+  ndkVersion: string;
+  ndkBuild: string;
+}
+
+export interface ElfDynamicInfo {
+  found: boolean;
+  source: 'dynamic-segment' | 'section-headers' | 'none';
+  soname: string | null;
+  needed: string[];
+  buildId: string;
+  android: AndroidIdent | null;
+  abi: string;
+  relocCount: number;
+  relocBySection: Record<string, number>;
+  usedApackedRelocs: boolean;
+  relocations: RelocationTable;
+  /** Nama dynsym per indeks (untuk relocations.csv). */
+  symNames: string[];
+  imports: ImportEntry[];
+  exports: ExportEntry[];
+  pltStubCount: number;
+  warnings: string[];
+}
+
 export interface AnalysisSummary {
   fileId: string;
   fileName: string;
@@ -227,6 +292,7 @@ export interface AnalysisSummary {
   warnings: string[];
   disasmEngine: 'capstone' | 'fallback' | 'pending';
   stringsCount: number;
+  dynamic: ElfDynamicInfo;
 }
 
 export interface ParsedElfContext {

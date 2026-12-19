@@ -85,6 +85,66 @@ export function renderDepsFooter(shown: number, total: number): string {
   </div>`;
 }
 
+const DYN_ROWS = 300;
+
+function renderImportExportPanel(summary: ActiveFileState['summary']): string {
+  const d = summary.dynamic;
+  if (!d || (!d.found && d.imports.length === 0 && d.exports.length === 0)) return '';
+  const imps = d.imports.slice(0, DYN_ROWS);
+  const exps = d.exports.slice(0, DYN_ROWS);
+  const note = (total: number): string =>
+    total > DYN_ROWS
+      ? `<p class="muted tiny">Menampilkan ${DYN_ROWS} dari ${formatNumber(total)}; daftar lengkap ada di ZIP ekspor.</p>`
+      : '';
+  const impRows = imps
+    .map(
+      (i) => `<tr>
+        <td class="mono">${escapeHtml(i.name)}</td>
+        <td class="mono">${escapeHtml(i.library || '-')}${i.libSource === 'heuristic' ? ' ~' : ''}</td>
+        <td class="mono">${escapeHtml(i.version || '-')}</td>
+        <td class="mono">${i.gotAddr ? formatHex(i.gotAddr) : '-'}</td>
+        <td class="mono">${i.pltAddr ? formatHex(i.pltAddr) : '-'}</td>
+        <td class="mono">${formatNumber(i.callSites)}</td>
+      </tr>`,
+    )
+    .join('');
+  const expRows = exps
+    .map(
+      (e) => `<tr>
+        <td class="mono">${escapeHtml(e.name)}</td>
+        <td class="mono">${formatHex(e.address)}</td>
+        <td class="mono">${formatNumber(e.size)}</td>
+        <td>${escapeHtml(e.binding)}</td>
+        <td>${escapeHtml(e.visibility)}</td>
+        <td>${escapeHtml(e.type)}</td>
+      </tr>`,
+    )
+    .join('');
+  return `
+      <section class="section">
+        <details class="card card-pad-sm dyn-panel">
+          <summary>Impor/Ekspor (${formatNumber(d.imports.length)} / ${formatNumber(d.exports.length)})</summary>
+          <div class="dyn-block">
+            <div class="section-heading">Impor (${formatNumber(d.imports.length)})</div>
+            ${note(d.imports.length)}
+            <div class="dyn-scroll"><table class="dyn-table">
+              <thead><tr><th>Nama</th><th>Library</th><th>Versi</th><th>GOT</th><th>PLT</th><th>Call site</th></tr></thead>
+              <tbody>${impRows || '<tr><td colspan="6" class="muted">Tidak ada impor.</td></tr>'}</tbody>
+            </table></div>
+            <p class="muted tiny">Tanda ~ = library diperkirakan dari DT_NEEDED (tanpa versi simbol).</p>
+          </div>
+          <div class="dyn-block">
+            <div class="section-heading">Ekspor (${formatNumber(d.exports.length)})</div>
+            ${note(d.exports.length)}
+            <div class="dyn-scroll"><table class="dyn-table">
+              <thead><tr><th>Nama</th><th>Alamat</th><th>Ukuran</th><th>Binding</th><th>Visibility</th><th>Type</th></tr></thead>
+              <tbody>${expRows || '<tr><td colspan="6" class="muted">Tidak ada ekspor.</td></tr>'}</tbody>
+            </table></div>
+          </div>
+        </details>
+      </section>`;
+}
+
 export function renderOverview(file: ActiveFileState): string {
   const { summary } = file;
   const { header, buildInfo, gopclntab, sourceCounts, callGraph } = summary;
@@ -163,6 +223,8 @@ export function renderOverview(file: ActiveFileState): string {
         </div>
       </section>
 
+      ${renderImportExportPanel(summary)}
+
       <div class="two-col">
         <section class="section">
           <div class="section-heading">Header ELF64</div>
@@ -186,6 +248,22 @@ export function renderOverview(file: ActiveFileState): string {
             <div class="kv-row">
               <span class="kv-k">SONAME</span>
               <span class="kv-v mono truncate">${escapeHtml(header.soname || '-')}</span>
+            </div>
+            <div class="kv-row kv-row-col">
+              <span class="kv-k">Build-ID</span>
+              <span class="kv-v mono break-word tiny">${escapeHtml(summary.dynamic?.buildId || '-')}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-k">NDK / ABI</span>
+              <span class="kv-v mono truncate">${escapeHtml(
+                summary.dynamic?.android
+                  ? `${summary.dynamic.android.ndkVersion || 'NDK ?'} · API ${summary.dynamic.android.apiLevel} · ${summary.dynamic.abi}`
+                  : `- · ${summary.dynamic?.abi ?? '-'}`,
+              )}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-k">Relokasi / Impor / Ekspor</span>
+              <span class="kv-v mono">${formatNumber(summary.dynamic?.relocCount ?? 0)} / ${formatNumber(summary.dynamic?.imports.length ?? 0)} / ${formatNumber(summary.dynamic?.exports.length ?? 0)}</span>
             </div>
             <div class="kv-row kv-row-col">
               <span class="kv-k">SHA-256</span>

@@ -62,6 +62,8 @@ export function findContainingSymbol(
 export interface BinaryXrefIndexResult {
   callGraph: CallGraphSummary;
   stringXrefGroups: StringXrefGroupEntry[];
+  /** Jumlah bl/b per alamat stub PLT (hanya bila pltAddrs diberikan). */
+  pltCallCounts: Map<number, number>;
 }
 
 /**
@@ -78,7 +80,9 @@ export function buildBinaryXrefAndCallGraph(
   symbols: UnifiedSymbol[],
   symbolByAddr: Map<number, UnifiedSymbol>,
   mainPath: string,
+  pltAddrs?: ReadonlySet<number>,
 ): BinaryXrefIndexResult {
+  const pltCallCounts = new Map<number, number>();
   const { bytes, view, header, programHeaders, sections } = elf;
   const le = header.littleEndian;
 
@@ -261,6 +265,9 @@ export function buildBinaryXrefAndCallGraph(
 
       if (sem.k === 'branch' && (sem.mn === 'bl' || sem.mn === 'b') && sem.target !== null) {
         // BL / B (target absolut dari insn.detail.op[0].imm)
+        if (pltAddrs !== undefined && pltAddrs.has(sem.target)) {
+          pltCallCounts.set(sem.target, (pltCallCounts.get(sem.target) ?? 0) + 1);
+        }
         const targetSym = resolveBranchTarget(sem.target);
         if (targetSym) {
           recordEdge(sym.address, targetSym.address);
@@ -336,5 +343,6 @@ export function buildBinaryXrefAndCallGraph(
       callees,
     },
     stringXrefGroups,
+    pltCallCounts,
   };
 }
