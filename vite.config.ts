@@ -4,7 +4,9 @@ import { VitePWA } from 'vite-plugin-pwa';
 export default defineConfig({
   base: '/',
   optimizeDeps: {
-    exclude: ['capstone-wasm'],
+    // @alexaltea/capstone-js adalah bundle CJS (Emscripten): harus ikut pre-bundling dev agar
+    // dapat di-import sebagai ESM. File .wasm dimuat lewat `?url` + locateFile (lihat capstoneBridge).
+    include: ['@alexaltea/capstone-js'],
   },
   worker: {
     format: 'es',
@@ -16,7 +18,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('capstone-wasm') || id.endsWith('.wasm')) {
+          if (id.includes('@alexaltea/capstone-js')) {
             return 'wasm-capstone';
           }
           if (id.includes('jszip')) {

@@ -6,19 +6,19 @@ import type {
 import type { ParsedElfFile } from './elfParser';
 import { vaddrToOffset } from './elfParser';
 import { resolveDataAtVaddr } from '../disasm/strings';
+import { decodeDetailRange } from '../disasm/capstoneBridge';
 import {
   ALL_GPR_MASK,
-  decodeBranch,
   findExplicitLen,
-  gprWriteMask,
   isTerminator,
+  semFromDetail,
+  semFromWord,
+  viewFromDetail,
+  viewFromWord,
+  type InsnView,
+  type Sem,
 } from '../disasm/regtrack';
 import { SymbolResolver } from '../disasm/symbolResolver';
-
-function signExtend(val: number, bits: number): number {
-  const shift = 32 - bits;
-  return (val << shift) >> shift;
-}
 
 function derivePkgGroup(pkgName: string, mainPath: string): string {
   if (!pkgName || pkgName === 'unknown' || pkgName === 'global') return 'other';
@@ -218,15 +218,25 @@ export function buildBinaryXrefAndCallGraph(
 
     clearAll();
 
-    const wordAt = (k: number): number | null =>
-      k >= 0 && k < insnCount ? view.getUint32(fileOff + k * 4, le) >>> 0 : null;
+    // Capstone detail untuk seluruh fungsi sekaligus (operand + regs_access). null = API tidak
+    // tersedia / gagal saat runtime -> decoder word manual dipakai sebagai fallback.
+    const details = decodeDetailRange(bytes.subarray(fileOff, fileOff + insnCount * 4), sym.address);
+    const wordAtRaw = (k: number): number => view.getUint32(fileOff + k * 4, le) >>> 0;
+
+    const viewOf = (k: number): InsnView => {
+      const d = details !== null ? details[k] : null;
+      return d ? viewFromDetail(d) : viewFromWord(wordAtRaw(k), sym.address + k * 4);
+    };
+    const viewAt = (k: number): InsnView | null => (k >= 0 && k < insnCount ? views[k] : null);
     const isTargetIdx = (k: number): boolean => k >= 0 && k < insnCount && targetFlags[k] === 1;
 
     // Pra-pindai: branch target di dalam fungsi = titik temu aliran (state tidak pasti).
+    const views: InsnView[] = new Array<InsnView>(insnCount);
     targetFlags.fill(0, 0, insnCount);
     for (let i = 0; i < insnCount; i++) {
-      const w = view.getUint32(fileOff + i * 4, le) >>> 0;
-      const br = decodeBranch(w, sym.address + i * 4);
+      const v = viewOf(i);
+      views[i] = v;
+      const br = v.branch;
       if (br && br.kind !== 'call' && br.target !== undefined) {
         const rel = br.target - sym.address;
         if (rel >= 0 && rel % 4 === 0 && rel / 4 < insnCount) targetFlags[rel / 4] = 1;
@@ -237,9 +247,10 @@ export function buildBinaryXrefAndCallGraph(
       if (scannedInsns >= maxTotalInsns) break;
       scannedInsns++;
 
-      const off = fileOff + i * 4;
       const pc = sym.address + i * 4;
-      const u = view.getUint32(off, le) >>> 0;
+      const d = details !== null ? details[i] : null;
+      const sem: Sem = d ? semFromDetail(d) : semFromWord(wordAtRaw(i), pc);
+      const v = views[i];
 
       if (targetFlags[i] === 1) clearAll();
 
@@ -248,60 +259,50 @@ export function buildBinaryXrefAndCallGraph(
       let newVal = 0;
       let newPc = 0;
 
-      const br = decodeBranch(u, pc);
-      if (br && (br.kind === 'call' || br.kind === 'jump') && br.target !== undefined) {
-        // BL / B imm26
-        const targetSym = resolveBranchTarget(br.target);
+      if (sem.k === 'branch' && (sem.mn === 'bl' || sem.mn === 'b') && sem.target !== null) {
+        // BL / B (target absolut dari insn.detail.op[0].imm)
+        const targetSym = resolveBranchTarget(sem.target);
         if (targetSym) {
           recordEdge(sym.address, targetSym.address);
         }
-      } else if ((u & 0x9f000000) >>> 0 === 0x10000000) {
-        // ADR
-        const immlo = (u >>> 29) & 0x3;
-        const immhi = (u >>> 5) & 0x7ffff;
-        const imm = signExtend((immhi << 2) | immlo, 21);
-        const rd = u & 0x1f;
-        recordString(pc + imm, sym, pc, findExplicitLen(wordAt, isTargetIdx, insnCount, i, rd));
-      } else if ((u & 0xff800000) >>> 0 === 0x91000000) {
-        // ADD immediate (64-bit) paired with ADRP
-        const sh = (u >>> 22) & 1;
-        const imm12 = (u >>> 10) & 0xfff;
-        const rn = (u >>> 5) & 0x1f;
-        const rd = u & 0x1f;
-        if (rn < 31 && rd < 31 && regPc[rn] >= 0 && pc - regPc[rn] <= 64) {
-          const val = sh ? imm12 * 4096 : imm12;
-          const full = regVal[rn] + val;
-          recordString(full, sym, pc, findExplicitLen(wordAt, isTargetIdx, insnCount, i, rd));
+      } else if (sem.k === 'adr') {
+        if (sem.target !== null) {
+          const len =
+            sem.rd !== null ? findExplicitLen(viewAt, isTargetIdx, insnCount, i, sem.rd) : undefined;
+          recordString(sem.target, sym, pc, len);
+        }
+      } else if (sem.k === 'add') {
+        // ADD immediate (64-bit) berpasangan dengan ADRP
+        const rn = sem.rn;
+        const rd = sem.rd;
+        if (rn !== null && rd !== null && sem.imm !== null && regPc[rn] >= 0 && pc - regPc[rn] <= 64) {
+          const full = regVal[rn] + sem.imm;
+          recordString(full, sym, pc, findExplicitLen(viewAt, isTargetIdx, insnCount, i, rd));
           newReg = rd;
           newVal = full;
           newPc = regPc[rn];
         }
-      } else if ((u & 0xbf000000) >>> 0 === 0x18000000) {
+      } else if (sem.k === 'ldrlit') {
         // LDR literal (32/64-bit)
-        const imm19 = signExtend((u >>> 5) & 0x7ffff, 19);
-        recordString(pc + imm19 * 4, sym, pc);
-      } else if ((u & 0x9f000000) >>> 0 === 0x90000000) {
+        if (sem.target !== null) recordString(sem.target, sym, pc);
+      } else if (sem.k === 'adrp') {
         // ADRP: halaman baru untuk Rd (diset setelah pembersihan di bawah)
-        const immlo = (u >>> 29) & 0x3;
-        const immhi = (u >>> 5) & 0x7ffff;
-        const imm = signExtend((immhi << 2) | immlo, 21);
-        const rd = u & 0x1f;
-        if (rd < 31) {
-          newReg = rd;
-          newVal = Math.floor(pc / 4096) * 4096 + imm * 4096;
+        if (sem.rd !== null && sem.page !== null) {
+          newReg = sem.rd;
+          newVal = sem.page;
           newPc = pc;
         }
       }
 
-      // Setiap penulisan register (ldr/ldp/mov/movk/add/sub/logical/csel/... dan bl/blr)
+      // Setiap penulisan register (regs_access -> writeRegs; bl/blr membersihkan x0..x18)
       // menghapus pelacakan register tujuan.
-      clearMask(gprWriteMask(u));
+      clearMask(v.writeMask);
       if (newReg >= 0) {
         regVal[newReg] = newVal;
         regPc[newReg] = newPc;
       }
 
-      if (isTerminator(br)) clearAll();
+      if (isTerminator(v.branch)) clearAll();
     }
   }
 

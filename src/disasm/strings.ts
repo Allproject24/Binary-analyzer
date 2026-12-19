@@ -1,6 +1,7 @@
 import type { IndexedStringHit } from '../types/worker';
 import type { ParsedElfFile } from '../parsers/elfParser';
 import { findSectionByVaddr, PT_LOAD, vaddrToOffset } from '../parsers/elfParser';
+import type { InsnDetail } from './capstoneBridge';
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -311,4 +312,34 @@ export function extractStringsIndex(
   }
 
   return results;
+}
+
+/**
+ * Immediate konstanta ke register umum dari operand Capstone (insn.detail.op), bukan regex op_str.
+ * Mencakup MOVZ / MOVN / MOV / ORR(alias mov #imm): Capstone merender semuanya sebagai
+ * `mov xN, #imm` dengan op[1].imm = nilai penuh. MOVK sengaja TIDAK dihitung (hanya mengubah
+ * sebagian bit register; pemanggil memperlakukannya sebagai penulisan biasa).
+ */
+export function movImmFromDetail(d: InsnDetail): { rd: number; imm: number } | null {
+  const mn = d.mnemonic;
+  if (mn !== 'mov' && mn !== 'movz' && mn !== 'movn' && mn !== 'orr') return null;
+  if (d.ops.length !== 2) return null;
+  const dst = d.ops[0];
+  const src = d.ops[1];
+  if (dst.type !== 'reg' || dst.reg < 0 || dst.reg >= 31) return null;
+  if (src.type !== 'imm') return null;
+  return { rd: dst.reg, imm: src.imm };
+}
+
+/**
+ * Target ADRP/ADR dari operand Capstone: op[0] = register tujuan, op[1].imm = alamat absolut
+ * (ADRP: alamat halaman 4 KiB; ADR: alamat byte). `page` true untuk ADRP.
+ */
+export function adrTargetFromDetail(
+  d: InsnDetail,
+): { rd: number | null; target: number; page: boolean } | null {
+  if (d.mnemonic !== 'adrp' && d.mnemonic !== 'adr') return null;
+  if (d.ops.length < 2 || d.ops[0].type !== 'reg' || d.ops[1].type !== 'imm') return null;
+  const rd = d.ops[0].reg >= 0 && d.ops[0].reg < 31 && d.ops[0].width === 64 ? d.ops[0].reg : null;
+  return { rd, target: d.ops[1].imm, page: d.mnemonic === 'adrp' };
 }

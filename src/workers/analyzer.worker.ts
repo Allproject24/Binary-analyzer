@@ -14,6 +14,7 @@ import { parseGoBuildInfo } from '../parsers/goBuildInfo';
 import { parseGopclntab } from '../parsers/gopclntab';
 import { mergeAndGroupSymbols } from '../parsers/symbols';
 import { buildBinaryXrefAndCallGraph } from '../parsers/xrefIndex';
+import { ensureDisasmEngine } from '../disasm/capstoneBridge';
 import { disassembleAndAnnotateFunction } from '../disasm/annotator';
 import { extractStringsIndex } from '../disasm/strings';
 import { SymbolResolver } from '../disasm/symbolResolver';
@@ -114,6 +115,8 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         stage: 'Membangun indeks call graph & string xref…',
         percent: 88,
       });
+      // Capstone detail API harus siap (async) sebelum pemindaian xref yang sinkron.
+      await ensureDisasmEngine();
       const xrefIdx = buildBinaryXrefAndCallGraph(
         elf,
         merged.symbols,

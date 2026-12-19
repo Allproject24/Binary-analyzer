@@ -16,7 +16,7 @@ Seluruh proses analisis berjalan **100% lokal di browser** menggunakan Web Worke
    - Menggabungkan simbol dari `.gopclntab`, `.dynsym`, `.plt`/`.plt.got`, `.eh_frame`, dan target `BL`/`B`.
    - Deduplikasi per alamat dengan prioritas: `.gopclntab` > `.dynsym` > `plt` > `unwind` > `bl-target` (`sub_<alamat>`).
 4. **Disassembler ARM64 + Anotasi**:
-   - Menggunakan `capstone-wasm` (ARM64) jika tersedia, dengan fallback decoder AArch64 ringan bawaan (mendukung `ADRP`, `ADR`, `ADD`, `SUB`, `LDR`/`STR`, `LDP`/`STP`, `BL`, `B`, `B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `MOVZ`/`MOVN`/`MOVK`, `RET`, dan lainnya).
+   - Menggunakan `@alexaltea/capstone-js` 5.0.9 (ARM64, mode detail: operand + `regs_access`) jika tersedia, dengan fallback decoder AArch64 ringan bawaan (mendukung `ADRP`, `ADR`, `ADD`, `SUB`, `LDR`/`STR`, `LDP`/`STP`, `BL`, `B`, `B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `MOVZ`/`MOVN`/`MOVK`, `RET`, dan lainnya).
    - Resolusi pasangan `ADRP+ADD`, `ADR`, dan `LDR` literal ke string printable atau hex di `.rodata`/`.data`.
    - Resolusi target `BL`/`B` ke nama paket dan fungsi.
 5. **Pengelompokan Paket, Pencarian & Filter**:
