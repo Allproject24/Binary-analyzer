@@ -1374,3 +1374,72 @@ html, body, #app { touch-action: pan-x pan-y; }
 .dyn-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .dyn-table th, .dyn-table td { padding: 4px 8px; text-align: left; white-space: nowrap; border-bottom: 1px solid rgba(128, 128, 128, 0.2); }
 .dyn-table th { position: sticky; top: 0; background: inherit; font-weight: 600; }
+
+/* Refactor: Mode bar & badge (Go = blue, Native = orange) */
+.mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  background: rgba(15, 23, 42, 0.65);
+  overflow-x: auto;
+}
+
+.mode-badge {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mode-badge-go {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #93c5fd;
+}
+
+.mode-badge-native {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(249, 115, 22, 0.5);
+  color: #fdba74;
+}
+
+.mode-switch-hint {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.file-chip-mode {
+  display: inline-block;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  margin-right: 4px;
+  letter-spacing: 0.03em;
+}
+
+.file-chip-mode.chip-go {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+.file-chip-mode.chip-native {
+  background: rgba(249, 115, 22, 0.22);
+  color: #fdba74;
+}
+
+.native-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(249, 115, 22, 0.2);
+  color: #fdba74;
+  margin-left: 4px;
+}

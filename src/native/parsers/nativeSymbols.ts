@@ -1,0 +1,52 @@
+import type { UnifiedSymbol } from '../../core/types/elf';
+import type { ParsedElfFile } from '../../core/elf';
+import { SHT_DYNSYM, SHT_SYMTAB } from '../../core/elf';
+import {
+  mergeSymbolsBase,
+  parseEhFrameUnwind,
+  parseElfSymTable,
+  parsePltStubs,
+  scanBlTargets,
+  type RawSymbol,
+} from '../../core/elf/symbolBase';
+import type { NativeSymbolSource } from '../types';
+
+const NATIVE_SOURCE_PRIORITY: Record<NativeSymbolSource, number> = {
+  symtab: 5,
+  dynsym: 4,
+  plt: 3,
+  unwind: 2,
+  'bl-target': 1,
+};
+
+export function mergeNativeSymbols(elf: ParsedElfFile): {
+  symbols: UnifiedSymbol[];
+  sourceCounts: Record<NativeSymbolSource, number>;
+  symbolByAddr: Map<number, UnifiedSymbol>;
+} {
+  const raw: RawSymbol[] = [];
+
+  for (const sym of parseElfSymTable(elf, SHT_SYMTAB, 'symtab')) raw.push(sym);
+  for (const sym of parseElfSymTable(elf, SHT_DYNSYM, 'dynsym')) raw.push(sym);
+  for (const sym of parsePltStubs(elf)) raw.push(sym);
+  for (const sym of parseEhFrameUnwind(elf)) raw.push(sym);
+
+  const existing = new Set<number>(raw.map((r) => r.address));
+  for (const sym of scanBlTargets(elf, existing)) raw.push(sym);
+
+  const merged = mergeSymbolsBase(elf, raw, NATIVE_SOURCE_PRIORITY);
+
+  const sourceCounts: Record<NativeSymbolSource, number> = {
+    dynsym: merged.sourceCounts.dynsym,
+    symtab: merged.sourceCounts.symtab,
+    plt: merged.sourceCounts.plt,
+    unwind: merged.sourceCounts.unwind,
+    'bl-target': merged.sourceCounts['bl-target'],
+  };
+
+  return {
+    symbols: merged.symbols,
+    sourceCounts,
+    symbolByAddr: merged.symbolByAddr,
+  };
+}

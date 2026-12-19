@@ -1,0 +1,434 @@
+import type { IndexedStringHit } from '../../core/types/elf';
+import {
+  escapeHtml,
+  formatBytes,
+  formatHex,
+  formatNumber,
+} from '../../core/ui/format';
+import {
+  formatStringDisplay,
+  renderSearchInput,
+  renderSymbolsFooter,
+} from '../../core/ui/components';
+import type { NativeActiveFileState } from '../types';
+
+const DYN_ROWS = 400;
+
+export function buildNativeModeBadge(file: NativeActiveFileState): string {
+  const d = file.summary.dynamic;
+  const abi = d.abi || 'arm64-v8a';
+  if (d.android) {
+    const ndk = d.android.ndkVersion ? `NDK ${d.android.ndkVersion}` : 'NDK ?';
+    return `NATIVE · ${ndk} · API ${d.android.apiLevel} · ${abi}`;
+  }
+  const hasSymtab = file.summary.sourceCounts.symtab > 0;
+  return `NATIVE · ${hasSymtab ? 'Symbols' : 'Stripped'} · ${abi}`;
+}
+
+export function renderNativeOverview(file: NativeActiveFileState): string {
+  const { summary } = file;
+  const { header, dynamic: d, sourceCounts, callGraph } = summary;
+
+  const warningsHtml =
+    summary.warnings.length > 0
+      ? `<div class="alert alert-warn">
+          <div class="alert-title">Catatan (${summary.warnings.length})</div>
+          <ul class="alert-list">${summary.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
+        </div>`
+      : '';
+
+  const neededHtml =
+    d.needed.length > 0
+      ? `<div class="chip-wrap">${d.needed
+          .map((lib) => `<span class="meta-pill mono">${escapeHtml(lib)}</span>`)
+          .join('')}</div>`
+      : '<span class="muted">Statis (tanpa DT_NEEDED)</span>';
+
+  const sourceItems = [
+    { key: 'dynsym', label: 'dynsym', count: sourceCounts.dynsym, cls: 'badge-dyn' },
+    { key: 'symtab', label: 'symtab', count: sourceCounts.symtab, cls: 'badge-dyn' },
+    { key: 'plt', label: 'plt', count: sourceCounts.plt, cls: 'badge-plt' },
+    { key: 'unwind', label: 'unwind', count: sourceCounts.unwind, cls: 'badge-unwind' },
+    { key: 'bl-target', label: 'bl-target', count: sourceCounts['bl-target'], cls: 'badge-bl' },
+  ];
+
+  const relocEntries = Object.entries(d.relocBySection);
+  const relocDetailHtml =
+    relocEntries.length > 0
+      ? relocEntries
+          .map(
+            ([sec, cnt]) =>
+              `<div class="kv-row"><span class="kv-k mono">${escapeHtml(sec)}</span><span class="kv-v mono">${formatNumber(cnt)}</span></div>`,
+          )
+          .join('')
+      : '<div class="kv-empty muted tiny">Tidak ada relokasi.</div>';
+
+  return `
+    <div class="view-enter stack-12">
+      ${warningsHtml}
+
+      <div class="stat-grid">
+        <div class="stat-card">
+          <div class="stat-label">Impor / Ekspor</div>
+          <div class="stat-value">${formatNumber(d.imports.length)} / ${formatNumber(d.exports.length)}</div>
+          <div class="stat-sub">${formatNumber(d.pltStubCount)} stub PLT</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Relokasi</div>
+          <div class="stat-value">${formatNumber(d.relocCount)}</div>
+          <div class="stat-sub">${d.usedApackedRelocs ? 'APS2 packed' : 'standar'}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Fungsi</div>
+          <div class="stat-value">${formatNumber(sourceCounts.dynsym + sourceCounts.symtab)}</div>
+          <div class="stat-sub">${formatNumber(summary.symbols.length)} total terindeks</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Ukuran File</div>
+          <div class="stat-value">${formatBytes(header.fileSize)}</div>
+          <div class="stat-sub">${summary.elapsedMs} ms parse · ${formatNumber(callGraph.edgeCount)} edge</div>
+        </div>
+      </div>
+
+      <section class="section">
+        <div class="section-heading">Sumber Simbol Native</div>
+        <div class="card card-pad-sm">
+          <div class="source-grid">
+            ${sourceItems
+              .map(
+                (item) => `<button class="source-pill" data-action="filter-jump" data-source="${item.key}" type="button">
+                  <span class="badge ${item.cls}">${item.label}</span>
+                  <span class="source-num">${formatNumber(item.count)}</span>
+                </button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-heading">Identitas Library Native</div>
+        <div class="card kv-card">
+          <div class="kv-row">
+            <span class="kv-k">SONAME</span>
+            <span class="kv-v mono truncate">${escapeHtml(d.soname || '-')}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Target</span>
+            <span class="kv-v mono">${escapeHtml(header.eMachineName)} (${escapeHtml(header.eiClass)} · ${escapeHtml(header.eTypeName)})</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">NDK / ABI</span>
+            <span class="kv-v mono truncate">${escapeHtml(
+              d.android
+                ? `${d.android.ndkVersion || 'NDK ?'} · API ${d.android.apiLevel} · ${d.abi}`
+                : `- · ${d.abi}`,
+            )}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Program / Section</span>
+            <span class="kv-v mono">${header.ePhnum} / ${header.eShnum}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Entry Point</span>
+            <span class="kv-v mono">${formatHex(header.eEntry)}</span>
+          </div>
+          <div class="kv-row kv-row-col">
+            <span class="kv-k">Build-ID</span>
+            <span class="kv-v mono break-word tiny">${escapeHtml(d.buildId || '-')}</span>
+          </div>
+          <div class="kv-row kv-row-col">
+            <span class="kv-k">SHA-256</span>
+            <span class="kv-v mono break-word tiny">${escapeHtml(header.sha256)}</span>
+          </div>
+          <div class="kv-row kv-row-col">
+            <span class="kv-k">DT_NEEDED</span>
+            <div class="kv-v">${neededHtml}</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-heading">Relokasi per Sumber (${formatNumber(d.relocCount)})</div>
+        <div class="card kv-card">${relocDetailHtml}</div>
+      </section>
+    </div>
+  `;
+}
+
+export function renderNativeImpExpView(file: NativeActiveFileState): string {
+  const d = file.summary.dynamic;
+  const imps = d.imports.slice(0, DYN_ROWS);
+  const exps = d.exports.slice(0, DYN_ROWS);
+
+  const note = (total: number): string =>
+    total > DYN_ROWS
+      ? `<p class="muted tiny">Menampilkan ${DYN_ROWS} dari ${formatNumber(total)}; daftar lengkap ada di nativeZip.</p>`
+      : '';
+
+  const impRows = imps
+    .map(
+      (i) => `<tr>
+        <td class="mono">${escapeHtml(i.name)}</td>
+        <td class="mono">${escapeHtml(i.version || '-')}</td>
+        <td class="mono">${escapeHtml(i.library || '-')}</td>
+        <td class="mono">${i.gotAddr ? formatHex(i.gotAddr) : '-'}</td>
+        <td class="mono">${i.pltAddr ? formatHex(i.pltAddr) : '-'}</td>
+        <td class="mono">${formatNumber(i.callSites)}</td>
+        <td>${escapeHtml(i.libSource)}</td>
+      </tr>`,
+    )
+    .join('');
+
+  const expRows = exps
+    .map(
+      (e) => `<tr>
+        <td class="mono">${escapeHtml(e.name)}</td>
+        <td class="mono">${e.address > 0 ? `<button type="button" class="btn-link mono" data-action="open-disasm" data-addr="${e.address}">${formatHex(e.address)}</button>` : '-'}</td>
+        <td class="mono">${formatNumber(e.size)}</td>
+        <td>${escapeHtml(e.binding)}</td>
+        <td>${escapeHtml(e.visibility)}</td>
+        <td>${escapeHtml(e.type)}</td>
+      </tr>`,
+    )
+    .join('');
+
+  return `
+    <div class="view-enter stack-12">
+      <section class="section">
+        <div class="section-heading">Impor (${formatNumber(d.imports.length)})</div>
+        <div class="card card-pad-sm">
+          ${note(d.imports.length)}
+          <div class="dyn-scroll"><table class="dyn-table">
+            <thead><tr><th>Nama</th><th>Versi</th><th>Library</th><th>GOT</th><th>PLT</th><th>Call site</th><th>Sumber Lib</th></tr></thead>
+            <tbody>${impRows || '<tr><td colspan="7" class="muted">Tidak ada impor.</td></tr>'}</tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-heading">Ekspor (${formatNumber(d.exports.length)})</div>
+        <div class="card card-pad-sm">
+          ${note(d.exports.length)}
+          <div class="dyn-scroll"><table class="dyn-table">
+            <thead><tr><th>Nama</th><th>Alamat</th><th>Ukuran</th><th>Binding</th><th>Visibility</th><th>Type</th></tr></thead>
+            <tbody>${expRows || '<tr><td colspan="6" class="muted">Tidak ada ekspor.</td></tr>'}</tbody>
+          </table></div>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+export function renderNativeSymbolsShell(
+  file: NativeActiveFileState,
+  totalCount: number,
+  shownCount: number,
+  multiFileCount: number,
+): string {
+  const { filter } = file;
+  const sourceChips = [
+    { id: '', label: 'Semua' },
+    { id: 'dynsym', label: 'dynsym' },
+    { id: 'symtab', label: 'symtab' },
+    { id: 'plt', label: 'plt' },
+    { id: 'unwind', label: 'unwind' },
+    { id: 'bl-target', label: 'bl-target' },
+  ];
+
+  const showCross = filter.crossFile && filter.query.trim().length > 0;
+
+  return `
+    <div class="view-enter">
+      <div class="sticky-controls">
+        ${renderSearchInput({
+          id: 'search-input',
+          value: filter.query,
+          placeholder: 'Cari simbol C/C++, PLT, 0x……',
+          clearAction: 'clear-search',
+        })}
+
+        <div class="chip-row" aria-label="Filter sumber native">
+          ${sourceChips
+            .map(
+              (c) =>
+                `<button type="button" class="filter-chip${filter.source === c.id ? ' active' : ''}" data-action="chip-source" data-source="${c.id}">${c.label}</button>`,
+            )
+            .join('')}
+          ${
+            multiFileCount > 1
+              ? `<button type="button" class="filter-chip${filter.crossFile ? ' active-cross' : ''}" data-action="toggle-cross">Lintas file</button>`
+              : ''
+          }
+        </div>
+      </div>
+
+      <div class="list-filters">
+        <div class="list-status">
+          <span><strong>${formatNumber(totalCount)}</strong> ${showCross ? 'hasil lintas file' : 'simbol cocok'}</span>
+          ${
+            filter.source || filter.query
+              ? `<button type="button" class="btn-link" data-action="reset-filters">Reset</button>`
+              : `<span>Tap untuk detail</span>`
+          }
+        </div>
+      </div>
+
+      <div id="symbols-list" class="sym-list"></div>
+
+      ${renderSymbolsFooter(shownCount, totalCount)}
+    </div>
+  `;
+}
+
+export function renderNativeStringsView(
+  hits: IndexedStringHit[],
+  query: string,
+  loading: boolean,
+): string {
+  const rowsHtml = hits
+    .map((h) => {
+      const refCount = h.xref?.functions.length ?? 0;
+      const refsHtml =
+        h.xref && refCount > 0
+          ? `<div class="xref-refs">
+              ${h.xref.functions
+                .map((fn) => {
+                  const inst = h.xref?.instructions.find((ins) => ins.func === fn.name);
+                  return `<button type="button" class="xref-fn-btn" data-action="open-disasm" data-addr="${fn.addr}">
+                    <span class="mono truncate">${escapeHtml(fn.name)}</span>
+                    <span class="mono muted tiny">${inst ? formatHex(inst.pc) : formatHex(fn.addr)}</span>
+                  </button>`;
+                })
+                .join('')}
+            </div>`
+          : `<div class="xref-refs muted tiny">Tidak ada xref instruksi langsung terindeks.</div>`;
+
+      return `<details class="str-row">
+        <summary class="str-summary">
+          <div class="str-row-top">
+            <span class="sym-addr mono">${formatHex(h.address)}</span>
+            <span class="meta-pill mono">${refCount > 0 ? `${refCount} fn` : escapeHtml(h.section)}</span>
+          </div>
+          <div class="str-val mono truncate">${formatStringDisplay(h.value, h.xref?.truncated, h.xref?.raw)}</div>
+        </summary>
+        ${refsHtml}
+      </details>`;
+    })
+    .join('');
+
+  return `
+    <div class="view-enter">
+      <div class="sticky-controls">
+        <div class="search-row">
+          <div class="flex-1">
+            ${renderSearchInput({
+              id: 'strings-search-input',
+              value: query,
+              placeholder: 'Cari C-string / raw .rodata…',
+            })}
+          </div>
+          <button type="button" class="btn btn-primary btn-h40" data-action="search-strings" ${loading ? 'disabled' : ''}>
+            ${loading ? '…' : 'Cari'}
+          </button>
+        </div>
+        <div class="list-status">
+          <span><strong>${hits.length}</strong> string native</span>
+          <span>Tap string untuk lihat fungsi perujuk</span>
+        </div>
+      </div>
+
+      <div class="str-list">
+        ${
+          loading
+            ? `<div class="center-state"><div class="spinner"></div><p>Memindai raw .rodata…</p></div>`
+            : hits.length > 0
+              ? rowsHtml
+              : `<div class="center-state">Tekan <strong>Cari</strong> untuk memuat C-string &amp; raw <code>.rodata</code> XREF.</div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+export function renderNativeExportView(
+  file: NativeActiveFileState,
+  isBusy: boolean,
+  progressText: string,
+  progressPct: number,
+): string {
+  const { summary } = file;
+  const cachedCount = file.disasmCache.size;
+
+  return `
+    <div class="view-enter stack-12">
+      <section class="section">
+        <div class="section-heading">Ekspor Native ZIP (nativeZip)</div>
+        <div class="card card-pad-sm stack-12">
+          <div class="export-head">
+            <div class="export-file mono truncate">${escapeHtml(file.fileName)}</div>
+            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${cachedCount} fungsi ter-cache · ${formatNumber(summary.dynamic.relocCount)} relokasi</div>
+          </div>
+
+          <div class="check-list">
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">report.json</div>
+                <div class="muted tiny">Header ELF64, SHA-256, SONAME, Build-ID, NDK/ABI &amp; statistik</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">imports.csv</div>
+                <div class="muted tiny">${formatNumber(summary.dynamic.imports.length)} impor + GOT/PLT/library/call_sites</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">exports.csv</div>
+                <div class="muted tiny">${formatNumber(summary.dynamic.exports.length)} ekspor + addr/size/binding/visibility/type</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">relocations.csv</div>
+                <div class="muted tiny">${formatNumber(summary.dynamic.relocCount)} relokasi (APS2/RELR/RELA/REL)</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">summary_extra.json</div>
+                <div class="muted tiny">Ringkasan dinamis: SONAME, DT_NEEDED, NDK, PLT stub count</div>
+              </div>
+            </div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">disasm_resolved.md / .txt</div>
+                <div class="muted tiny">Disassembly ARM64 native teranotasi (PLT &amp; GOT)</div>
+              </div>
+            </div>
+          </div>
+
+          ${
+            isBusy
+              ? `<div class="progress-inline">
+                  <div class="progress-meta"><span>${escapeHtml(progressText)}</span><span>${progressPct}%</span></div>
+                  <div class="progress-track"><div class="progress-fill" style="width:${progressPct}%"></div></div>
+                </div>`
+              : ''
+          }
+
+          <button type="button" class="btn btn-primary btn-export" data-action="export-zip" ${isBusy ? 'disabled' : ''}>
+            ${isBusy ? 'Memproses nativeZip…' : 'Ekspor nativeZip'}
+          </button>
+        </div>
+      </section>
+    </div>
+  `;
+}
