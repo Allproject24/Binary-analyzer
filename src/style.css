@@ -1320,3 +1320,49 @@ textarea {
 /* No horizontal drift or accidental pinch-zoom of the app shell. */
 html, body, #app { touch-action: pan-x pan-y; }
 .main-scroll { overflow-x: hidden; }
+
+/* ---- Detail view polish ---- */
+.detail-pills {
+  padding: 2px 0 0;
+  min-height: 0;
+}
+
+.detail-meta {
+  gap: 10px;
+}
+
+.xref-fn-btn {
+  align-items: flex-start;
+}
+
+.xref-fn-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.xref-fn-btn > .mono.muted {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* String references in the detail view: same inset rounded card as the other blocks. */
+.str-list.str-list-card {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.str-list.str-list-card .str-row:last-child {
+  border-bottom: none;
+}
+
+/* Filter chips: soft fade at the right edge instead of a hard cut. */
+.chip-row {
+  padding-right: 28px;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}

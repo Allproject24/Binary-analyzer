@@ -275,7 +275,11 @@ export function createSymbolRowElement(
     btn.dataset.addr = String(sym.address);
   }
 
-  const pkgText = fileName ? `${fileName} · ${sym.pkgName}` : sym.pkgName;
+  const realPkg =
+    sym.pkgName && sym.pkgName.toLowerCase() !== String(sym.source).toLowerCase()
+      ? sym.pkgName
+      : 'tanpa paket';
+  const pkgText = fileName ? `${fileName} · ${realPkg}` : realPkg;
   const fileLabel = sym.sourceFile
     ? ` · ${shortFileName(sym.sourceFile)}${sym.lineStart > 0 ? `:${sym.lineStart}` : ''}`
     : '';
@@ -701,7 +705,7 @@ export function renderDetailView(
                   ? disasm.callers
                       .map(
                         (c) => `<button type="button" class="xref-fn-btn" data-action="open-disasm" data-addr="${c.addr}">
-                          <span class="mono truncate">${escapeHtml(c.name)}</span>
+                          <span class="xref-fn-name mono">${escapeHtml(c.name)}</span>
                           <span class="mono muted tiny">${formatHex(c.addr)}</span>
                         </button>`,
                       )
@@ -721,7 +725,7 @@ export function renderDetailView(
                   ? disasm.callees
                       .map(
                         (c) => `<button type="button" class="xref-fn-btn" data-action="open-disasm" data-addr="${c.addr}">
-                          <span class="mono truncate">${escapeHtml(c.name)}</span>
+                          <span class="xref-fn-name mono">${escapeHtml(c.name)}</span>
                           <span class="mono muted tiny">${formatHex(c.addr)}</span>
                         </button>`,
                       )
@@ -737,7 +741,9 @@ export function renderDetailView(
             ${disasm.instructions
               .map((insn) => {
                 const isResolved = Boolean(insn.refString);
-                const isBranch = Boolean(insn.targetAddr && insn.targetSymbol);
+                const isBranch = Boolean(
+                  insn.targetAddr && insn.targetSymbol && !/^0x[0-9a-f]+$/i.test(insn.targetSymbol.trim()),
+                );
                 let pill = '';
                 if (isBranch && insn.targetAddr && insn.targetSymbol) {
                   pill = `<button type="button" class="ann-pill ann-branch mono" data-action="open-disasm" data-addr="${insn.targetAddr}">→ ${escapeHtml(insn.targetSymbol)}</button>`;
@@ -763,7 +769,7 @@ export function renderDetailView(
           disasm.stringsXref.length > 0
             ? `<section class="section">
                 <div class="section-heading">Referensi String (${disasm.stringsXref.length})</div>
-                <div class="str-list">
+                <div class="str-list str-list-card">
                   ${disasm.stringsXref
                     .map(
                       (sx) => `<div class="str-row">
