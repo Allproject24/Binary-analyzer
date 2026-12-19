@@ -6,6 +6,14 @@ import type {
 import type { ParsedElfFile } from './elfParser';
 import { vaddrToOffset } from './elfParser';
 import { resolveDataAtVaddr } from '../disasm/strings';
+import {
+  ALL_GPR_MASK,
+  decodeBranch,
+  findExplicitLen,
+  gprWriteMask,
+  isTerminator,
+} from '../disasm/regtrack';
+import { SymbolResolver } from '../disasm/symbolResolver';
 
 function signExtend(val: number, bits: number): number {
   const shift = 32 - bits;
@@ -95,11 +103,10 @@ export function buildBinaryXrefAndCallGraph(
   const maxTotalInsns = 2_500_000;
   let scannedInsns = 0;
 
-  const resolveBranchTarget = (target: number): UnifiedSymbol | null => {
-    const exact = symbolByAddr.get(target);
-    if (exact) return exact;
-    return findContainingSymbol(symbols, target);
-  };
+  // Resolver yang sama dengan anotasi disasm (range lookup entry <= target < entry+size).
+  const resolver = new SymbolResolver(symbols, symbolByAddr);
+  const resolveBranchTarget = (target: number): UnifiedSymbol | null =>
+    resolver.resolve(target)?.symbol ?? null;
 
   const recordEdge = (fromAddr: number, toAddr: number) => {
     if (fromAddr === toAddr) return;
@@ -130,24 +137,38 @@ export function buildBinaryXrefAndCallGraph(
   ) => {
     if (targetAddr <= 0) return;
     let acc = strMap.get(targetAddr);
-    if (!acc) {
-      if (strMap.size >= 4000) return;
+    if (!acc || (acc.raw && explicitLen !== undefined)) {
+      if (!acc && strMap.size >= 4000) return;
       const resolved = resolveDataAtVaddr(elf, targetAddr, 120, explicitLen);
-      if (!resolved || resolved.encoding === 'hex' || resolved.value.length < 3) {
+      // Nol / data biner / hex bukan string: jangan masuk strings_xref.
+      if (
+        !resolved ||
+        resolved.nonString ||
+        resolved.encoding === 'hex' ||
+        resolved.value.length < 3
+      ) {
         return;
       }
-      acc = {
-        addr: targetAddr,
-        value: resolved.value,
-        section: resolved.section,
-        pkgGroup: derivePkgGroup(sym.pkgName, mainPath),
-        truncated: resolved.truncated,
-        raw: Boolean(resolved.raw),
-        funcSet: new Set(),
-        functions: [],
-        instructions: [],
-      };
-      strMap.set(targetAddr, acc);
+      if (!acc) {
+        acc = {
+          addr: targetAddr,
+          value: resolved.value,
+          section: resolved.section,
+          pkgGroup: derivePkgGroup(sym.pkgName, mainPath),
+          truncated: resolved.truncated,
+          raw: Boolean(resolved.raw),
+          funcSet: new Set(),
+          functions: [],
+          instructions: [],
+        };
+        strMap.set(targetAddr, acc);
+      } else if (!resolved.raw) {
+        // Panjang eksplisit tiba belakangan: ganti blob raw dengan string tepat.
+        acc.value = resolved.value;
+        acc.section = resolved.section;
+        acc.truncated = resolved.truncated;
+        acc.raw = false;
+      }
     }
     const funcKey = `${sym.address}`;
     if (!acc.funcSet.has(funcKey) && acc.functions.length < 40) {
@@ -163,10 +184,26 @@ export function buildBinaryXrefAndCallGraph(
     }
   };
 
-  const adrpPage = new Float64Array(32);
-  const adrpPc = new Float64Array(32);
-  const movzImm = new Int32Array(32);
-  const movzPc = new Float64Array(32);
+  // Register tracking: nilai halaman/alamat hanya berlaku sampai register ditulis ulang.
+  const regVal = new Float64Array(32);
+  const regPc = new Float64Array(32);
+  const targetFlags = new Uint8Array(2050);
+
+  const clearAll = (): void => {
+    regPc.fill(-1);
+  };
+  const clearMask = (mask: number): void => {
+    if (mask === ALL_GPR_MASK) {
+      regPc.fill(-1);
+      return;
+    }
+    let m = mask;
+    while (m !== 0) {
+      const bit = m & -m;
+      regPc[31 - Math.clz32(bit)] = -1;
+      m &= m - 1;
+    }
+  };
 
   for (const sym of symbols) {
     if (scannedInsns >= maxTotalInsns) break;
@@ -179,23 +216,22 @@ export function buildBinaryXrefAndCallGraph(
     const insnCount = Math.floor(maxBytes / 4);
     if (insnCount <= 0) continue;
 
-    adrpPage.fill(-1);
-    adrpPc.fill(-1);
-    movzImm.fill(-1);
-    movzPc.fill(-1);
+    clearAll();
 
-    // Look ahead (up to 6 words) for `mov/movz x<lenReg>, #imm` right after an ADD/ADR.
-    const peekLenAhead = (i: number, lenReg: number): number | undefined => {
-      if (lenReg < 0) return undefined;
-      for (let k = 1; k <= 6 && i + k < insnCount; k++) {
-        const w = view.getUint32(fileOff + (i + k) * 4, le) >>> 0;
-        if ((w & 0x7f800000) !== 0x52800000) continue;
-        if (((w >>> 21) & 3) !== 0 || (w & 0x1f) !== lenReg) continue;
-        const imm = (w >>> 5) & 0xffff;
-        if (imm >= 1 && imm <= 4096) return imm;
+    const wordAt = (k: number): number | null =>
+      k >= 0 && k < insnCount ? view.getUint32(fileOff + k * 4, le) >>> 0 : null;
+    const isTargetIdx = (k: number): boolean => k >= 0 && k < insnCount && targetFlags[k] === 1;
+
+    // Pra-pindai: branch target di dalam fungsi = titik temu aliran (state tidak pasti).
+    targetFlags.fill(0, 0, insnCount);
+    for (let i = 0; i < insnCount; i++) {
+      const w = view.getUint32(fileOff + i * 4, le) >>> 0;
+      const br = decodeBranch(w, sym.address + i * 4);
+      if (br && br.kind !== 'call' && br.target !== undefined) {
+        const rel = br.target - sym.address;
+        if (rel >= 0 && rel % 4 === 0 && rel / 4 < insnCount) targetFlags[rel / 4] = 1;
       }
-      return undefined;
-    };
+    }
 
     for (let i = 0; i < insnCount; i++) {
       if (scannedInsns >= maxTotalInsns) break;
@@ -205,80 +241,67 @@ export function buildBinaryXrefAndCallGraph(
       const pc = sym.address + i * 4;
       const u = view.getUint32(off, le) >>> 0;
 
-      // BL / B imm26
-      if ((u & 0xfc000000) === 0x94000000 || (u & 0xfc000000) === 0x14000000) {
-        const imm26 = signExtend(u & 0x03ffffff, 26);
-        const target = pc + imm26 * 4;
-        const targetSym = resolveBranchTarget(target);
+      if (targetFlags[i] === 1) clearAll();
+
+      // Pemakai state (sebelum penulisan oleh instruksi ini diterapkan).
+      let newReg = -1;
+      let newVal = 0;
+      let newPc = 0;
+
+      const br = decodeBranch(u, pc);
+      if (br && (br.kind === 'call' || br.kind === 'jump') && br.target !== undefined) {
+        // BL / B imm26
+        const targetSym = resolveBranchTarget(br.target);
         if (targetSym) {
           recordEdge(sym.address, targetSym.address);
         }
-        continue;
-      }
-
-      // MOVZ (64/32-bit, hw=0) -> capture small string length candidates
-      if ((u & 0x7f800000) === 0x52800000) {
-        const hw = (u >>> 21) & 3;
-        const imm16 = (u >>> 5) & 0xffff;
-        const rd = u & 0x1f;
-        if (hw === 0 && imm16 >= 1 && imm16 <= 4096 && rd < 31) {
-          movzImm[rd] = imm16;
-          movzPc[rd] = pc;
-        }
-        continue;
-      }
-
-      // ADRP
-      if ((u & 0x9f000000) === 0x90000000) {
+      } else if ((u & 0x9f000000) >>> 0 === 0x10000000) {
+        // ADR
         const immlo = (u >>> 29) & 0x3;
         const immhi = (u >>> 5) & 0x7ffff;
         const imm = signExtend((immhi << 2) | immlo, 21);
         const rd = u & 0x1f;
-        adrpPage[rd] = Math.floor(pc / 4096) * 4096 + imm * 4096;
-        adrpPc[rd] = pc;
-        continue;
-      }
-
-      // ADR
-      if ((u & 0x9f000000) === 0x10000000) {
-        const immlo = (u >>> 29) & 0x3;
-        const immhi = (u >>> 5) & 0x7ffff;
-        const imm = signExtend((immhi << 2) | immlo, 21);
-        const rd = u & 0x1f;
-        const lenReg = rd + 1 < 31 ? rd + 1 : -1;
-        const explicitLen =
-          lenReg >= 0 && movzImm[lenReg] > 0 && pc - movzPc[lenReg] <= 24
-            ? movzImm[lenReg]
-            : peekLenAhead(i, lenReg);
-        recordString(pc + imm, sym, pc, explicitLen);
-        continue;
-      }
-
-      // ADD immediate (64-bit) paired with ADRP
-      if ((u & 0xff800000) === 0x91000000) {
+        recordString(pc + imm, sym, pc, findExplicitLen(wordAt, isTargetIdx, insnCount, i, rd));
+      } else if ((u & 0xff800000) >>> 0 === 0x91000000) {
+        // ADD immediate (64-bit) paired with ADRP
         const sh = (u >>> 22) & 1;
         const imm12 = (u >>> 10) & 0xfff;
         const rn = (u >>> 5) & 0x1f;
         const rd = u & 0x1f;
-        const prevPage = adrpPage[rn];
-        if (prevPage >= 0 && pc - adrpPc[rn] <= 64) {
-          const val = sh ? imm12 << 12 : imm12;
-          const lenReg = rd + 1 < 31 ? rd + 1 : -1;
-          const explicitLen =
-            lenReg >= 0 && movzImm[lenReg] > 0 && pc - movzPc[lenReg] <= 24
-              ? movzImm[lenReg]
-              : peekLenAhead(i, lenReg);
-          recordString(prevPage + val, sym, pc, explicitLen);
+        if (rn < 31 && rd < 31 && regPc[rn] >= 0 && pc - regPc[rn] <= 64) {
+          const val = sh ? imm12 * 4096 : imm12;
+          const full = regVal[rn] + val;
+          recordString(full, sym, pc, findExplicitLen(wordAt, isTargetIdx, insnCount, i, rd));
+          newReg = rd;
+          newVal = full;
+          newPc = regPc[rn];
         }
-        continue;
+      } else if ((u & 0xbf000000) >>> 0 === 0x18000000) {
+        // LDR literal (32/64-bit)
+        const imm19 = signExtend((u >>> 5) & 0x7ffff, 19);
+        recordString(pc + imm19 * 4, sym, pc);
+      } else if ((u & 0x9f000000) >>> 0 === 0x90000000) {
+        // ADRP: halaman baru untuk Rd (diset setelah pembersihan di bawah)
+        const immlo = (u >>> 29) & 0x3;
+        const immhi = (u >>> 5) & 0x7ffff;
+        const imm = signExtend((immhi << 2) | immlo, 21);
+        const rd = u & 0x1f;
+        if (rd < 31) {
+          newReg = rd;
+          newVal = Math.floor(pc / 4096) * 4096 + imm * 4096;
+          newPc = pc;
+        }
       }
 
-      // LDR literal (32/64-bit)
-      if ((u & 0xbf000000) === 0x18000000) {
-        const imm19 = signExtend((u >>> 5) & 0x7ffff, 19);
-        const target = pc + imm19 * 4;
-        recordString(target, sym, pc);
+      // Setiap penulisan register (ldr/ldp/mov/movk/add/sub/logical/csel/... dan bl/blr)
+      // menghapus pelacakan register tujuan.
+      clearMask(gprWriteMask(u));
+      if (newReg >= 0) {
+        regVal[newReg] = newVal;
+        regPc[newReg] = newPc;
       }
+
+      if (isTerminator(br)) clearAll();
     }
   }
 

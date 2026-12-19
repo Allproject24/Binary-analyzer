@@ -5,7 +5,9 @@ import { findSectionByVaddr, PT_LOAD, vaddrToOffset } from '../parsers/elfParser
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 const MAX_STRING_HEADER_LEN = 8192;
-const MIN_EXPLICIT_LEN = 8;
+const MIN_EXPLICIT_LEN = 3;
+/** Di bawah ini panjang eksplisit wajib 100% printable (string pendek seperti "Ptrs:"). */
+const STRICT_PRINTABLE_BELOW = 8;
 const MAX_EXPLICIT_LEN = 4096;
 const MAX_RAW_LEN = 32;
 
@@ -98,6 +100,12 @@ export interface ResolvedDataValue {
   truncated: boolean;
   /** true when neither StringHeader nor an explicit length was available (capped at 32 chars). */
   raw?: boolean;
+  /**
+   * Set when the target is NOT a string: 'zero' (all-zero bytes) or 'binary' (non-printable data).
+   * `value` then holds an inline label such as "(zero)" / "(raw .data.rel.ro)"; callers must not
+   * treat it as a string reference (no Referensi String / strings_xref entry).
+   */
+  nonString?: 'zero' | 'binary';
 }
 
 function isPrintableByte(b: number): boolean {
@@ -167,11 +175,16 @@ export function resolveDataAtVaddr(
       if (isPrintableByte(b)) printable++;
       else if (b >= 0xc2 && b <= 0xf4) hasHighUtf8 = true;
     }
-    if (slice.length >= 1 && (printable >= Math.ceil(slice.length * 0.7) || hasHighUtf8)) {
+    const strict = explicitLen < STRICT_PRINTABLE_BELOW;
+    const okBytes = strict
+      ? slice.length === explicitLen && printable === slice.length
+      : slice.length >= 1 && (printable >= Math.ceil(slice.length * 0.7) || hasHighUtf8);
+    if (okBytes) {
       const decoded = textDecoder.decode(slice);
       // Packed-table look ("Ints:Ptrs:pmull…"): several ':' with no space or '/' => not a sentence.
+      // Hanya relevan untuk panjang besar; string pendek eksplisit ("Ptrs:") sudah pasti tepat.
       const colons = (decoded.match(/:/g) ?? []).length;
-      const looksLikeTable = colons >= 2 && !/[\s/]/.test(decoded);
+      const looksLikeTable = !strict && colons >= 2 && !/[\s/]/.test(decoded);
       if (!looksLikeTable) {
         const { text, truncated } = sanitizePrintable(decoded, maxLen);
         return {
@@ -221,14 +234,24 @@ export function resolveDataAtVaddr(
     }
   }
 
+  // Bukan string: nol semua atau data biner. Jangan pernah tampil sebagai string.
   const hexEnd = Math.min(elf.bytes.length, off + 8);
-  const hexSlice = elf.bytes.subarray(off, hexEnd);
-  if (hexSlice.length > 0) {
+  const probe = elf.bytes.subarray(off, hexEnd);
+  if (probe.length > 0) {
+    let allZero = true;
+    for (let i = 0; i < probe.length; i++) {
+      if (probe[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    const where = secName || 'mem';
     return {
-      value: toHexPreview(hexSlice, 8),
+      value: allZero ? '(zero)' : `(raw ${where})`,
       encoding: 'hex',
-      section: secName || 'mem',
+      section: where,
       truncated: false,
+      nonString: allZero ? 'zero' : 'binary',
     };
   }
 

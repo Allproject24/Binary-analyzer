@@ -16,6 +16,7 @@ import { mergeAndGroupSymbols } from '../parsers/symbols';
 import { buildBinaryXrefAndCallGraph } from '../parsers/xrefIndex';
 import { disassembleAndAnnotateFunction } from '../disasm/annotator';
 import { extractStringsIndex } from '../disasm/strings';
+import { SymbolResolver } from '../disasm/symbolResolver';
 
 interface WorkerFileContext {
   fileId: string;
@@ -23,6 +24,7 @@ interface WorkerFileContext {
   elf: ParsedElfFile;
   summary: AnalysisSummary;
   symbolByAddr: Map<number, UnifiedSymbol>;
+  resolver: SymbolResolver;
   xrefByAddr: Map<number, StringXrefGroupEntry>;
 }
 
@@ -32,21 +34,23 @@ function post(msg: WorkerResponse): void {
   self.postMessage(msg);
 }
 
-function toCallRefs(
-  addrs: number[] | undefined,
-  symbolByAddr: Map<number, UnifiedSymbol>,
-): CallGraphRef[] {
+function toCallRefs(addrs: number[] | undefined, resolver: SymbolResolver): CallGraphRef[] {
   if (!addrs || addrs.length === 0) return [];
   const refs: CallGraphRef[] = [];
+  const seen = new Set<number>();
   for (const addr of addrs) {
-    const sym = symbolByAddr.get(addr);
-    if (!sym) continue;
-    refs.push({
-      addr: sym.address,
-      name: sym.fullName,
-      pkg: sym.pkgName,
-      file: sym.sourceFile,
-    });
+    // Resolver yang sama dengan anotasi disasm (range lookup, fallback sub_<hex>).
+    const hit = resolver.resolve(addr);
+    if (hit) {
+      if (seen.has(hit.symbol.address)) continue;
+      seen.add(hit.symbol.address);
+      refs.push({
+        addr: hit.symbol.address,
+        name: hit.symbol.fullName,
+        pkg: hit.symbol.pkgName,
+        file: hit.symbol.sourceFile,
+      });
+    }
   }
   return refs;
 }
@@ -151,6 +155,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         elf,
         summary,
         symbolByAddr: merged.symbolByAddr,
+        resolver: new SymbolResolver(merged.symbols, merged.symbolByAddr),
         xrefByAddr,
       });
 
@@ -174,15 +179,15 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
       const ctx = files.get(req.fileId);
       if (!ctx) throw new Error('Konteks berkas tidak ditemukan di worker.');
 
-      const sym = ctx.symbolByAddr.get(req.symbolAddress);
+      const sym = ctx.symbolByAddr.get(req.symbolAddress) ?? ctx.resolver.resolve(req.symbolAddress)?.symbol;
       if (!sym) {
         throw new Error(
           `Simbol pada alamat 0x${req.symbolAddress.toString(16)} tidak ditemukan.`,
         );
       }
 
-      const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.symbolByAddr);
-      const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.symbolByAddr);
+      const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.resolver);
+      const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.resolver);
 
       const result = withSourceMeta(
         await disassembleAndAnnotateFunction(
@@ -193,6 +198,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
           req.maxInstructions ?? 2000,
           callers,
           callees,
+          ctx.resolver,
         ),
         sym,
       );
@@ -224,8 +230,8 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
         if (!sym) continue;
 
         const remaining = Math.max(16, maxTotal - totalInsns);
-        const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.symbolByAddr);
-        const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.symbolByAddr);
+        const callers = toCallRefs(ctx.summary.callGraph.callers[sym.address], ctx.resolver);
+        const callees = toCallRefs(ctx.summary.callGraph.callees[sym.address], ctx.resolver);
 
         const res = await disassembleAndAnnotateFunction(
           req.fileId,
@@ -235,6 +241,7 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerRequest>) => {
           Math.min(maxPerFunc, remaining),
           callers,
           callees,
+          ctx.resolver,
         );
         results.push(withSourceMeta(res, sym));
         totalInsns += res.insnCount;

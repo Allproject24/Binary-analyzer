@@ -8,7 +8,16 @@ import type {
 import type { ParsedElfFile } from '../parsers/elfParser';
 import { PT_LOAD } from '../parsers/elfParser';
 import { disassembleArm64 } from './capstoneBridge';
-import { resolveDataAtVaddr } from './strings';
+import { resolveDataAtVaddr, type ResolvedDataValue } from './strings';
+import {
+  ALL_GPR_MASK,
+  decodeBranch,
+  findExplicitLen,
+  gprWriteMask,
+  isTerminator,
+  wordFromBytesHex,
+} from './regtrack';
+import { SymbolResolver } from './symbolResolver';
 
 function parseHexImmediate(token: string): number | null {
   const cleaned = token.trim().replace(/^#/, '');
@@ -55,30 +64,11 @@ function regNumber(token: string | undefined): number | null {
   return n >= 0 && n < 31 ? n : null;
 }
 
-/**
- * Look for `mov/movz x(N+1), #imm` within a few instructions around an ADRP+ADD / ADR
- * that loads into xN: the Go (ptr, len) pair. Returns imm if 0 < imm <= 4096.
- */
-function findExplicitLenSafe(
-  insns: Array<{ mnemonic: string; opStr: string }>,
-  idx: number,
-  destToken: string | undefined,
-): number | undefined {
-  const dest = regNumber(destToken);
-  if (dest === null || dest + 1 > 30) return undefined;
-  const lenReg = dest + 1;
-  const lo = Math.max(0, idx - 6);
-  const hi = Math.min(insns.length - 1, idx + 6);
-  for (let k = hi; k >= lo; k--) {
-    if (k === idx) continue;
-    const mn = insns[k].mnemonic.toLowerCase();
-    if (mn !== 'mov' && mn !== 'movz') continue;
-    const parts = insns[k].opStr.split(',');
-    if (regNumber(parts[0]) !== lenReg) continue;
-    const imm = parseHexImmediate(parts[1] ?? '');
-    if (imm !== null && imm > 0 && imm <= 4096) return imm;
-  }
-  return undefined;
+/** Nilai yang dilacak untuk sebuah register: halaman ADRP atau alamat hasil ADRP+ADD. */
+interface TrackedReg {
+  value: number;
+  /** Alamat ADRP asal; dipakai sebagai jendela jarak (<= 64 byte). */
+  originPc: number;
 }
 
 export async function disassembleAndAnnotateFunction(
@@ -89,7 +79,10 @@ export async function disassembleAndAnnotateFunction(
   maxInstructions = 2000,
   knownCallers: CallGraphRef[] = [],
   knownCallees: CallGraphRef[] = [],
+  resolverIn?: SymbolResolver,
 ): Promise<DisasmFunctionResult> {
+  const resolver =
+    resolverIn ?? new SymbolResolver(Array.from(symbolByAddr.values()), symbolByAddr);
   const warnings: string[] = [];
   const startAddr = symbol.address;
   const rangeSize = symbol.endAddress > symbol.address ? symbol.endAddress - symbol.address : 0;
@@ -133,10 +126,52 @@ export async function disassembleAndAnnotateFunction(
 
   if (warning) warnings.push(warning);
 
-  const adrpPages = new Map<string, { page: number; insnAddr: number }>();
   const annotated: DisasmInstruction[] = [];
   const stringsXref: StringXref[] = [];
-  const seenStringAddrs = new Set<number>();
+  const xrefIndexByAddr = new Map<number, number>();
+
+  // Word mentah tiap instruksi (dari bytesHex) -> dasar pelacakan register & branch.
+  const insnCount = rawInsns.length;
+  const words: Array<number | null> = rawInsns.map((r) => wordFromBytesHex(r.bytesHex));
+  const baseAddr = insnCount > 0 ? rawInsns[0].address : startAddr;
+
+  // Branch target di dalam fungsi = titik temu aliran: state register di sana tidak pasti.
+  const targetFlags = new Uint8Array(insnCount + 1);
+  for (let i = 0; i < insnCount; i++) {
+    const w = words[i];
+    if (w === null) continue;
+    const br = decodeBranch(w, rawInsns[i].address);
+    if (br && br.target !== undefined && br.kind !== 'call') {
+      const rel = br.target - baseAddr;
+      if (rel >= 0 && rel % 4 === 0 && rel / 4 < insnCount) targetFlags[rel / 4] = 1;
+    }
+  }
+  const isTargetIdx = (k: number): boolean => k >= 0 && k < insnCount && targetFlags[k] === 1;
+  const wordAt = (k: number): number | null => (k >= 0 && k < insnCount ? words[k] : null);
+
+  // Register tracking: hanya nilai yang PASTI. Setiap tulisan ke register menghapusnya.
+  const regs: Array<TrackedReg | null> = new Array<TrackedReg | null>(31).fill(null);
+  const clearAll = (): void => {
+    for (let r = 0; r < 31; r++) regs[r] = null;
+  };
+  const clearMask = (mask: number): void => {
+    if (mask === ALL_GPR_MASK) {
+      clearAll();
+      return;
+    }
+    let m = mask;
+    while (m !== 0) {
+      const bit = m & -m;
+      regs[31 - Math.clz32(bit)] = null;
+      m &= m - 1;
+    }
+  };
+  const live = (reg: string, pc: number): TrackedReg | null => {
+    const n = regNumber(reg);
+    if (n === null || reg.trim().toLowerCase().startsWith('w')) return null;
+    const t = regs[n];
+    return t && pc - t.originPc <= 64 ? t : null;
+  };
 
   const calleeMap = new Map<number, CallGraphRef>();
   for (const c of knownCallees) calleeMap.set(c.addr, c);
@@ -145,55 +180,105 @@ export async function disassembleAndAnnotateFunction(
     targetAddr: number,
     fromAddr: number,
     explicitLen?: number,
-  ): { value: string; encoding: 'ascii' | 'utf8' | 'hex' } | null => {
+  ): ResolvedDataValue | null => {
     const resolved = resolveDataAtVaddr(elf, targetAddr, 120, explicitLen);
     if (!resolved) return null;
-    if (!seenStringAddrs.has(targetAddr)) {
-      seenStringAddrs.add(targetAddr);
-      stringsXref.push({
-        address: targetAddr,
-        value: resolved.value,
-        encoding: resolved.encoding,
-        section: resolved.section,
-        fromFunc: symbol.fullName,
-        fromAddr,
-        fromFile: symbol.sourceFile,
-        truncated: resolved.truncated,
-        raw: resolved.raw ? true : undefined,
-      });
+    // Nol / data biner bukan string: tidak masuk Referensi String.
+    if (resolved.nonString) return resolved;
+    const entry: StringXref = {
+      address: targetAddr,
+      value: resolved.value,
+      encoding: resolved.encoding,
+      section: resolved.section,
+      fromFunc: symbol.fullName,
+      fromAddr,
+      fromFile: symbol.sourceFile,
+      truncated: resolved.truncated,
+      raw: resolved.raw ? true : undefined,
+    };
+    const existing = xrefIndexByAddr.get(targetAddr);
+    if (existing === undefined) {
+      xrefIndexByAddr.set(targetAddr, stringsXref.length);
+      stringsXref.push(entry);
+    } else if (stringsXref[existing].raw && !resolved.raw) {
+      // Panjang eksplisit tiba belakangan: ganti blob raw dengan string tepat.
+      stringsXref[existing] = entry;
     }
     return resolved;
   };
 
-  for (let insnIdx = 0; insnIdx < rawInsns.length; insnIdx++) {
+  for (let insnIdx = 0; insnIdx < insnCount; insnIdx++) {
     const insn = rawInsns[insnIdx];
     const mn = insn.mnemonic.toLowerCase();
     const ops = insn.opStr;
+    const word = words[insnIdx];
     let annotation = '';
     let targetAddr: number | undefined;
     let targetSymbol: string | undefined;
     let refStringAddr: number | undefined;
     let refString: string | undefined;
     let refEncoding: 'ascii' | 'utf8' | 'hex' | undefined;
+    // Nilai register tujuan yang baru (diset sesudah state lama dibersihkan).
+    let newTracked: { reg: number; value: number; originPc: number } | null = null;
+
+    // Titik temu aliran: jangan percaya state dari jalur lain.
+    if (word === null || isTargetIdx(insnIdx)) clearAll();
+
+    const lenFor = (destToken: string | undefined): number | undefined => {
+      const dest = regNumber(destToken);
+      if (dest === null) return undefined;
+      return findExplicitLen(wordAt, isTargetIdx, insnCount, insnIdx, dest);
+    };
+
+    const applyString = (
+      addr: number,
+      res: ResolvedDataValue | null,
+      kind: 'adr' | 'add' | 'ldr' | 'lit',
+    ): void => {
+      refStringAddr = addr;
+      const hexAddr = `0x${addr.toString(16)}`;
+      if (!res) {
+        if (kind === 'add') annotation = hexAddr;
+        return;
+      }
+      if (res.nonString) {
+        // "(zero)" / "(raw .data.rel.ro)": inline saja, bukan referensi string.
+        if (kind === 'add') annotation = `${hexAddr} ${res.value}`;
+        else if (kind === 'adr') annotation = `data @${hexAddr}: ${res.value}`;
+        else if (kind === 'ldr') annotation = `mem @${hexAddr}: ${res.value}`;
+        else annotation = `lit @${hexAddr}: ${res.value}`;
+        return;
+      }
+      refString = res.value;
+      refEncoding = res.encoding;
+      annotation = kind === 'add' ? `${hexAddr} "${res.value}"` : `"${res.value}"`;
+    };
 
     if (mn === 'bl' || mn === 'b' || mn.startsWith('b.')) {
       const target = parseHexImmediate(ops);
       if (target !== null) {
         targetAddr = target;
-        const sym = symbolByAddr.get(target);
-        if (sym) {
-          targetSymbol = sym.fullName;
-          annotation = `→ ${sym.fullName}`;
-          if ((mn === 'bl' || mn === 'b') && target !== startAddr && !calleeMap.has(target)) {
-            calleeMap.set(target, {
-              addr: target,
-              name: sym.fullName,
-              pkg: sym.pkgName,
-              file: sym.sourceFile,
-            });
-          }
-        } else {
+        const internal = mn !== 'bl' && target >= startAddr && target < endAddr;
+        if (internal) {
           annotation = `→ 0x${target.toString(16)}`;
+        } else {
+          const hit = resolver.resolve(target);
+          annotation = `→ ${resolver.nameFor(target)}`;
+          if (hit) {
+            targetSymbol = annotation.slice(2);
+            if (
+              (mn === 'bl' || mn === 'b') &&
+              hit.symbol.address !== startAddr &&
+              !calleeMap.has(hit.symbol.address)
+            ) {
+              calleeMap.set(hit.symbol.address, {
+                addr: hit.symbol.address,
+                name: hit.symbol.fullName,
+                pkg: hit.symbol.pkgName,
+                file: hit.symbol.sourceFile,
+              });
+            }
+          }
         }
       }
     } else if (mn === 'cbz' || mn === 'cbnz' || mn === 'tbz' || mn === 'tbnz') {
@@ -203,20 +288,11 @@ export async function disassembleAndAnnotateFunction(
         const target = parseHexImmediate(last);
         if (target !== null) {
           targetAddr = target;
-          const sym = symbolByAddr.get(target);
-          if (sym) {
-            targetSymbol = sym.fullName;
-            annotation = `→ ${sym.fullName}`;
+          if (target < startAddr || target >= endAddr) {
+            const hit = resolver.resolve(target);
+            annotation = `→ ${resolver.nameFor(target)}`;
+            if (hit) targetSymbol = annotation.slice(2);
           }
-        }
-      }
-    } else if (mn === 'adrp') {
-      const parts = ops.split(',');
-      if (parts.length >= 2) {
-        const reg = normalizeReg(parts[0]);
-        const page = parseHexImmediate(parts[1]);
-        if (page !== null) {
-          adrpPages.set(reg, { page, insnAddr: insn.address });
         }
       }
     } else if (mn === 'adr') {
@@ -224,46 +300,26 @@ export async function disassembleAndAnnotateFunction(
       if (parts.length >= 2) {
         const target = parseHexImmediate(parts[1]);
         if (target !== null) {
-          refStringAddr = target;
-          const res = recordString(
-            target,
-            insn.address,
-            findExplicitLenSafe(rawInsns, insnIdx, parts[0]),
-          );
-          if (res) {
-            refString = res.value;
-            refEncoding = res.encoding;
-            annotation =
-              res.encoding === 'hex'
-                ? `data @0x${target.toString(16)}: ${res.value}`
-                : `"${res.value}"`;
-          }
+          applyString(target, recordString(target, insn.address, lenFor(parts[0])), 'adr');
         }
       }
     } else if (mn === 'add') {
       const parts = ops.split(',');
       if (parts.length >= 3) {
-        const rn = normalizeReg(parts[1]);
-        const imm = parseHexImmediate(parts[2]);
-        const prev = adrpPages.get(rn);
-        if (prev && imm !== null && insn.address - prev.insnAddr <= 64) {
-          const fullAddr = prev.page + imm;
-          refStringAddr = fullAddr;
-          const res = recordString(
-            fullAddr,
-            insn.address,
-            findExplicitLenSafe(rawInsns, insnIdx, parts[0]),
-          );
-          if (res) {
-            refString = res.value;
-            refEncoding = res.encoding;
-            annotation =
-              res.encoding === 'hex'
-                ? `0x${fullAddr.toString(16)} (${res.value})`
-                : `0x${fullAddr.toString(16)} "${res.value}"`;
-          } else {
-            annotation = `0x${fullAddr.toString(16)}`;
-          }
+        const prev = live(parts[1], insn.address);
+        let imm = parseHexImmediate(parts[2]);
+        if (parts.length >= 4) {
+          // add xd, xn, #imm, lsl #12 — bentuk shift lain dianggap tidak pasti.
+          const sh = /^\s*lsl\s+#?(\S+)\s*$/i.exec(parts[3]);
+          const shAmt = sh ? parseHexImmediate(sh[1]) : null;
+          imm = imm !== null && shAmt === 12 ? imm * 4096 : null;
+        }
+        const rd = regNumber(parts[0]);
+        if (prev && imm !== null && rd !== null && !parts[0].trim().toLowerCase().startsWith('w')) {
+          const fullAddr = prev.value + imm;
+          applyString(fullAddr, recordString(fullAddr, insn.address, lenFor(parts[0])), 'add');
+          // Pertahankan origin ADRP agar jendela 64 byte tetap terhitung dari ADRP.
+          newTracked = { reg: rd, value: fullAddr, originPc: prev.originPc };
         }
       }
     } else if (mn === 'ldr' || mn === 'ldrb' || mn === 'ldrh') {
@@ -271,41 +327,51 @@ export async function disassembleAndAnnotateFunction(
       if (bracketIdx >= 0) {
         const inside = ops.slice(bracketIdx + 1).replace(/\]!?.*$/, '');
         const innerParts = inside.split(',');
-        const baseReg = normalizeReg(innerParts[0] ?? '');
-        const offImm = innerParts[1] ? parseHexImmediate(innerParts[1]) ?? 0 : 0;
-        const prev = adrpPages.get(baseReg);
-        if (prev && insn.address - prev.insnAddr <= 64) {
-          const fullAddr = prev.page + offImm;
-          refStringAddr = fullAddr;
-          const res = recordString(fullAddr, insn.address);
-          if (res) {
-            refString = res.value;
-            refEncoding = res.encoding;
-            annotation =
-              res.encoding === 'hex'
-                ? `mem @0x${fullAddr.toString(16)}: ${res.value}`
-                : `"${res.value}"`;
-          }
+        const prev = live(innerParts[0] ?? '', insn.address);
+        const offToken = innerParts[1];
+        const offImm = offToken === undefined ? 0 : parseHexImmediate(offToken);
+        if (prev && offImm !== null) {
+          const fullAddr = prev.value + offImm;
+          applyString(fullAddr, recordString(fullAddr, insn.address), 'ldr');
         }
       } else {
         const parts = ops.split(',');
         if (parts.length >= 2) {
           const target = parseHexImmediate(parts[1]);
           if (target !== null) {
-            refStringAddr = target;
-            const res = recordString(target, insn.address);
-            if (res) {
-              refString = res.value;
-              refEncoding = res.encoding;
-              annotation =
-                res.encoding === 'hex'
-                  ? `lit @0x${target.toString(16)}: ${res.value}`
-                  : `"${res.value}"`;
-            }
+            applyString(target, recordString(target, insn.address), 'lit');
           }
         }
       }
     }
+
+    // ADRP: catat halaman baru (diset sesudah pembersihan di bawah).
+    let adrpSet: { reg: number; page: number } | null = null;
+    if (mn === 'adrp') {
+      const parts = ops.split(',');
+      if (parts.length >= 2) {
+        const rd = regNumber(parts[0]);
+        const page = parseHexImmediate(parts[1]);
+        if (rd !== null && page !== null && !parts[0].trim().toLowerCase().startsWith('w')) {
+          adrpSet = { reg: rd, page };
+        }
+      }
+    }
+
+    // Semua instruksi yang MENULIS register membersihkan pelacakan register itu
+    // (ldr/ldp/mov/movk/add/sub/logical/csel/... , plus bl/blr membersihkan semuanya).
+    if (word === null) {
+      clearAll();
+    } else {
+      clearMask(gprWriteMask(word));
+    }
+    if (adrpSet) regs[adrpSet.reg] = { value: adrpSet.page, originPc: insn.address };
+    if (newTracked) {
+      regs[newTracked.reg] = { value: newTracked.value, originPc: newTracked.originPc };
+    }
+
+    // Setelah b/br/ret aliran lurus berakhir; instruksi berikutnya hanya dicapai lewat target.
+    if (word !== null && isTerminator(decodeBranch(word, insn.address))) clearAll();
 
     annotated.push({
       address: insn.address,
