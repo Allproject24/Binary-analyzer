@@ -19,6 +19,7 @@ import {
 import { triggerDownloadBlob } from '../../core/zip/writer';
 import type {
   FindInFileMode,
+  ImportEntry,
   NativeActiveFileState,
   NativeAnalysisSummary,
   NativeTab,
@@ -35,6 +36,7 @@ import {
   buildNativeModeBadge,
   renderNativeDataDetail,
   renderNativeExportView,
+  renderNativeImportDetail,
   renderNativeImpExpView,
   renderNativeOverview,
   renderNativeSymbolsShell,
@@ -105,6 +107,9 @@ export class NativeApp {
   private selectedCategory = '';
   private selectedKind = '';
   private dataDetailSym: UnifiedSymbol | null = null;
+  private importDetailEntry: ImportEntry | null = null;
+  private readonly importDisplaySymbols: UnifiedSymbol[] = [];
+  private readonly importIndexBySym = new Map<UnifiedSymbol, number>();
   private symbolizeInput = '';
   private symbolizeHits: SymbolizeHit[] = [];
   private symbolizeSearched = false;
@@ -141,6 +146,35 @@ export class NativeApp {
     };
     for (const entry of summary.stringXrefGroups) {
       this.xrefByAddr.set(entry.addr, entry);
+    }
+    const imports = summary.dynamic.imports;
+    for (let i = 0; i < imports.length; i++) {
+      const imp = imports[i];
+      const addr = imp.gotAddr || imp.pltAddr || 0;
+      const lib = imp.library || 'UND/GOT';
+      const sym: UnifiedSymbol = {
+        address: addr,
+        endAddress: addr,
+        size: 0,
+        insnCount: 0,
+        fullName: imp.name,
+        pkgName: lib,
+        funcName: imp.name,
+        source: 'dynsym',
+        sources: ['dynsym'],
+        sourceFile: '',
+        lineStart: 0,
+        lineEnd: 0,
+        elfTypeName: imp.type ? `STT_${imp.type.toUpperCase()}` : 'STT_NOTYPE',
+        elfBind: imp.binding || 'GLOBAL',
+        shndx: 0,
+        kind: 'IMPOR',
+        kindReason: 'dynamic import (UND/GOT)',
+        sectionName: imp.gotAddr ? '.got.plt' : 'SHN_UNDEF',
+        sectionFlags: imp.gotAddr ? 'PF_R|PF_W' : '-',
+      };
+      this.importDisplaySymbols.push(sym);
+      this.importIndexBySym.set(sym, i);
     }
     this.runFindSearch();
   }
@@ -212,6 +246,9 @@ export class NativeApp {
       }
     }
     if (!this.detailOpen) return '';
+    if (this.importDetailEntry) {
+      return renderNativeImportDetail(this.importDetailEntry);
+    }
     if (this.dataDetailSym) {
       const buf = this.host.getRawBytes(this.file.fileId);
       const bytes = buf ? new Uint8Array(buf) : null;
@@ -251,6 +288,8 @@ export class NativeApp {
   closeDetail(): void {
     this.detailOpen = false;
     this.dataDetailSym = null;
+    this.importDetailEntry = null;
+    this.importDetailEntry = null;
     this.findState.detailOpen = false;
   }
 
@@ -459,6 +498,19 @@ export class NativeApp {
         }
         return true;
       }
+      case 'open-import': {
+        const idx = Number(el.dataset.importIdx);
+        const imp = Number.isInteger(idx) ? this.file.summary.dynamic.imports[idx] : undefined;
+        if (imp) {
+          this.findState.detailOpen = false;
+          this.dataDetailSym = null;
+          this.importDetailEntry = imp;
+          this.detailOpen = true;
+          this.isDisasmLoading = false;
+          this.host.renderAll();
+        }
+        return true;
+      }
       case 'open-disasm': {
         const addr = Number(el.dataset.addr);
         if (Number.isFinite(addr)) void this.openFunctionDetail(addr);
@@ -474,6 +526,8 @@ export class NativeApp {
       }
       case 'close-detail': {
         this.detailOpen = false;
+        this.dataDetailSym = null;
+        this.importDetailEntry = null;
         this.host.renderAll();
         return true;
       }
@@ -690,9 +744,15 @@ export class NativeApp {
     const q = this.file.filter.query.trim().toLowerCase();
     const srcFilter = this.file.filter.source;
     const qHex = q.replace(/^0x/, '');
+    const pool =
+      this.selectedKind === 'IMPOR'
+        ? this.importDisplaySymbols
+        : this.selectedKind === ''
+          ? [...this.file.summary.symbols, ...this.importDisplaySymbols]
+          : this.file.summary.symbols;
 
-    return this.file.summary.symbols.filter((s) => {
-      if (srcFilter && s.source !== srcFilter) return false;
+    return pool.filter((s) => {
+      if (srcFilter && this.selectedKind !== 'IMPOR' && s.source !== srcFilter) return false;
       if (this.selectedKind) {
         if (this.selectedKind === 'FUNC' && s.kind !== 'FUNC') return false;
         if (this.selectedKind === 'DATA' && s.kind !== 'DATA') return false;
@@ -701,7 +761,17 @@ export class NativeApp {
       if (this.selectedCategory && !symbolMatchesCategory(s.funcName, this.selectedCategory)) return false;
       if (!q) return true;
       if (s.fullName.toLowerCase().includes(q)) return true;
-      if (s.address.toString(16).includes(qHex)) return true;
+      if (s.address > 0 && s.address.toString(16).includes(qHex)) return true;
+      const impIdx = this.importIndexBySym.get(s);
+      if (impIdx !== undefined) {
+        const imp = this.file.summary.dynamic.imports[impIdx];
+        if (imp) {
+          if (imp.library && imp.library.toLowerCase().includes(q)) return true;
+          if (imp.label && imp.label.toLowerCase().includes(q)) return true;
+          if (imp.gotAddr > 0 && imp.gotAddr.toString(16).includes(qHex)) return true;
+          if (imp.pltAddr > 0 && imp.pltAddr.toString(16).includes(qHex)) return true;
+        }
+      }
       const cached = this.file.disasmCache.get(s.address);
       if (cached && cached.stringsXref.some((sx) => sx.value.toLowerCase().includes(q))) {
         return true;
@@ -833,6 +903,29 @@ export class NativeApp {
           : `${sym.size}B · belum disasm`;
       } else if (kind === 'INVALID_FUNC') {
         metaEl.textContent = `${sym.size}B · non-exec`;
+      } else if (kind === 'IMPOR') {
+        const impIdx = this.importIndexBySym.get(sym);
+        if (impIdx !== undefined) {
+          btn.dataset.action = 'open-import';
+          btn.dataset.importIdx = String(impIdx);
+          const imp = this.file.summary.dynamic.imports[impIdx];
+          if (imp) {
+            const addrEl = btn.querySelector('.sym-addr');
+            if (addrEl) {
+              addrEl.textContent = imp.gotAddr
+                ? `GOT ${formatHex(imp.gotAddr)}`
+                : imp.pltAddr
+                  ? `PLT ${formatHex(imp.pltAddr)}`
+                  : 'UND';
+            }
+            const parts: string[] = [];
+            if (imp.library) parts.push(imp.library);
+            parts.push(`${imp.callSites} calls`);
+            metaEl.textContent = parts.join(' · ');
+          }
+        } else {
+          metaEl.textContent = 'UND';
+        }
       } else {
         metaEl.textContent = `${sym.size}B`;
       }

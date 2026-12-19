@@ -10,7 +10,7 @@ import {
   renderSearchInput,
   renderSymbolsFooter,
 } from '../../core/ui/components';
-import type { NativeActiveFileState } from '../types';
+import type { ImportEntry, NativeActiveFileState } from '../types';
 import { bytesToHexPreview } from '../parsers/symbolClassifier';
 import { detectAlgorithmKeywords, detectHeaderVersionStrings } from '../parsers/rawStrings';
 
@@ -382,7 +382,7 @@ export function renderNativeSymbolsShell(
   const cls = file.summary.classificationCounts;
   const funcCnt = cls?.func ?? file.summary.symbols.filter((s) => s.kind === 'FUNC').length;
   const dataCnt = cls?.data ?? file.summary.symbols.filter((s) => s.kind === 'DATA').length;
-  const imporCnt = cls?.impor ?? file.summary.dynamic.imports.length;
+  const imporCnt = file.summary.dynamic.imports.length + file.summary.symbols.filter((s) => s.kind === 'IMPOR').length;
   const metaCnt = cls?.meta ?? file.summary.symbols.filter((s) => s.kind === 'META').length;
   const showNoSttFuncBanner = cls !== undefined && cls.sttFuncCount === 0;
   const showCross = filter.crossFile && filter.query.trim().length > 0;
@@ -523,6 +523,7 @@ export function renderNativeExportView(
 ): string {
   const { summary } = file;
   const validFuncSet = new Set(summary.symbols.filter((s) => !s.kind || s.kind === 'FUNC').map((s) => s.address));
+  const validFuncCount = summary.classificationCounts?.func ?? validFuncSet.size;
   let cachedCount = 0;
   for (const addr of file.disasmCache.keys()) {
     if (validFuncSet.has(addr)) cachedCount++;
@@ -622,7 +623,7 @@ export function renderNativeExportView(
         <div class="card card-pad-sm stack-12">
           <div class="export-head">
             <div class="export-file mono truncate">${escapeHtml(file.fileName)}</div>
-            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${cachedCount} fungsi ter-cache · ${formatNumber(relCount)} relokasi</div>
+            <div class="muted tiny">${formatBytes(summary.fileSize)} · ${formatNumber(validFuncCount)} fungsi valid · ${formatNumber(cachedCount)} ter-cache · ${formatNumber(relCount)} relokasi</div>
           </div>
 
           <div class="export-groups">
@@ -784,6 +785,64 @@ export function renderNativeDataDetail(
               </section>`
             : ''
         }
+      </div>
+    </div>
+  `;
+}
+
+export function renderNativeImportDetail(imp: ImportEntry): string {
+  return `
+    <div class="detail-overlay">
+      <div class="detail-header">
+        <div class="detail-title-wrap">
+          <div class="detail-title-row">
+            <span class="badge badge-kind-impor">IMPOR</span>
+            <span class="mono tiny muted">${imp.gotAddr ? `GOT ${formatHex(imp.gotAddr)}` : imp.pltAddr ? `PLT ${formatHex(imp.pltAddr)}` : 'SHN_UNDEF'}</span>
+          </div>
+          <div class="detail-name mono truncate">${escapeHtml(imp.name)}</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-h40" data-action="close-detail">Tutup</button>
+      </div>
+
+      <div class="detail-body stack-12">
+        <div class="alert alert-info">
+          <span class="tiny">Simbol impor eksternal (UND/GOT) tidak di-disasm. Menampilkan detail ringkas impor.</span>
+        </div>
+
+        <div class="card kv-card">
+          <div class="kv-row kv-row-col">
+            <span class="kv-k">Label</span>
+            <span class="kv-v mono break-word tiny">${escapeHtml(imp.label || imp.name)}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Library</span>
+            <span class="kv-v mono">${escapeHtml(imp.library || '-')} <span class="muted tiny">(${escapeHtml(imp.libSource)})</span></span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Versi</span>
+            <span class="kv-v mono">${escapeHtml(imp.version || '-')}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">GOT Address</span>
+            <span class="kv-v mono">${imp.gotAddr ? formatHex(imp.gotAddr) : '-'}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">PLT Address</span>
+            <span class="kv-v mono">${imp.pltAddr ? formatHex(imp.pltAddr) : '-'}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Call Sites</span>
+            <span class="kv-v mono">${formatNumber(imp.callSites)}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Binding / Type</span>
+            <span class="kv-v mono">${escapeHtml(imp.binding || '-')} · ${escapeHtml(imp.type || '-')}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Symbol Index</span>
+            <span class="kv-v mono">${formatNumber(imp.symbolIndex)}</span>
+          </div>
+        </div>
       </div>
     </div>
   `;
