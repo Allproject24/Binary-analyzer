@@ -233,6 +233,9 @@ export interface GoGlobalDataWindow {
   asciiPreview: string;
   referencedBy?: string[];
   slice?: GoSliceDerefInfo;
+  dereferencedHex?: string;
+  dereferencedPtr?: number;
+  dereferencedNote?: string;
 }
 
 export interface GoStaticDataSummary {
@@ -240,6 +243,9 @@ export interface GoStaticDataSummary {
   symbols: GoGlobalDataWindow[];
   symbolWindows: GoGlobalDataWindow[];
   sliceDerefsCount: number;
+  largeArraysCount: number;
+  pointerDerefsCount: number;
+  validationFailures: Record<string, number>;
   note?: string;
   warning?: string;
 }

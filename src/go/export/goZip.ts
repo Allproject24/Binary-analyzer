@@ -263,7 +263,21 @@ function buildStringsXrefJson(summary: GoAnalysisSummary, batchXrefs: StringXref
     }
   }
 
-  return Array.from(merged.values()).map(({ _fnSet, _pcSet, ...rest }) => rest);
+  const CHUNK_SIZE = 4096;
+  return Array.from(merged.values()).map(({ _fnSet, _pcSet, ...rest }) => {
+    if (rest.string.length > CHUNK_SIZE) {
+      const chunks: string[] = [];
+      for (let i = 0; i < rest.string.length; i += CHUNK_SIZE) {
+        chunks.push(rest.string.slice(i, i + CHUNK_SIZE));
+      }
+      return {
+        ...rest,
+        fullLength: rest.string.length,
+        chunks,
+      };
+    }
+    return rest;
+  });
 }
 
 function buildCallGraphJson(summary: GoAnalysisSummary) {
@@ -455,7 +469,7 @@ function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name
       (s) => `| \`${s.name}\` | \`${formatHex(s.vaddr)}\` | ${s.size} | \`${formatHex(s.offset)}\` | \`0x${s.flags.toString(16)}\` |`,
     ),
     '',
-    `## symbolWindows — Data Statis Tier 1 / Global (window maks 256 byte, total ${sd.symbolWindows.length})`,
+    `## symbolWindows — Data Statis Tier 1 / Global (total ${sd.symbolWindows.length}, slice deref: ${sd.sliceDerefsCount}, array besar >256B: ${sd.largeArraysCount}, ptr deref 1-level: ${sd.pointerDerefsCount})`,
     ...(sd.note ? ['', `_${sd.note}_`] : []),
     '',
   ];
@@ -478,6 +492,14 @@ function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name
             '```text',
             sym.slice.dereferencedHex,
             ...(sym.slice.asciiPreview ? [`ASCII: ${sym.slice.asciiPreview}`] : []),
+            '```',
+          ]
+        : []),
+      ...(sym.dereferencedHex
+        ? [
+            `- **Pointer dereference**: ptr=\`${formatHex(sym.dereferencedPtr ?? 0)}\` (${sym.dereferencedNote || '1-level ptr'})`,
+            '```text',
+            sym.dereferencedHex,
             '```',
           ]
         : []),
@@ -601,6 +623,40 @@ export async function generateGoExportZip(
     (acc, s) => acc + (s.params ? s.params.filter((p) => p.typ === 'unknown' || p.typ.startsWith('unknown(')).length : 0),
     0,
   );
+  const sigsUnknownReturns = summary.goSignatures.filter((s) => s.returns === null).length;
+  const sigsResolvedTypes = summary.goSignatures.reduce(
+    (acc, s) =>
+      acc +
+      (s.params ? s.params.filter((p) => p.typ !== 'unknown' && !p.typ.startsWith('unknown(')).length : 0) +
+      (s.returns ? s.returns.filter((r) => r.typ !== 'unknown').length : 0),
+    0,
+  );
+  // Count generic register-deref inference hits on disassembled functions missing funcType
+  const disasmByAddr = new Map<number, DisasmFunctionResult>();
+  for (const d of disasms) disasmByAddr.set(d.symbolAddress, d);
+  let inferenceUsed = 0;
+  for (const sig of summary.goSignatures) {
+    if (sig.source && sig.source.includes('funcType')) continue;
+    const fn = disasmByAddr.get(sig.addr);
+    if (!fn || fn.instructions.length === 0) continue;
+    const head = fn.instructions.slice(0, 12);
+    const hasRegDeref = head.some(
+      (ins) =>
+        /^(ldr|ldrb|ldrh|str|strb|strh)$/i.test(ins.mnemonic) &&
+        /\[\s*x[0-7]/i.test(ins.opStr),
+    );
+    if (hasRegDeref) inferenceUsed++;
+  }
+  const signatureStats = {
+    total: summary.goSignatures.length,
+    withReturns: sigsWithReturns,
+    withParams: sigsWithParams,
+    resolvedTypes: sigsResolvedTypes,
+    unknownParams: sigsUnknownParams,
+    unknownReturns: sigsUnknownReturns,
+    inferenceUsed,
+  };
+  const stringChunksCount = stringsXrefFull.filter((s) => 'chunks' in s).length;
   const optionalNotes = summary.optionalNotes ?? [];
   const allWarnings = [...summary.warnings, ...extraWarnings, ...optionalNotes];
 
@@ -633,7 +689,11 @@ export async function generateGoExportZip(
     optionalNotes,
     ...(tierStats ? { disasmTiers: tierStats } : {}),
     signaturesUnknownParams: sigsUnknownParams,
+    signatureStats,
     signaturesCauseBreakdown: summary.signaturesCauseBreakdown,
+    dataWindowsDereferenced: summary.staticData.sliceDerefsCount + summary.staticData.pointerDerefsCount,
+    largeArrays: summary.staticData.largeArraysCount,
+    stringChunks: stringChunksCount,
     staticSliceDerefsCount: summary.staticData.sliceDerefsCount,
     liftingStats: liftStats,
     ...(summary.itabExtras.sourceStats ? { itabSourceStats: summary.itabExtras.sourceStats } : {}),
@@ -669,6 +729,7 @@ export async function generateGoExportZip(
     'disasm_resolved.md': 'Disassembly ARM64 Go prioritas teranotasi lengkap (big file).',
     'disasm_resolved.txt': 'Disassembly ARM64 Go prioritas plain text (big file).',
     '99_disasm_pseudo.md': 'Pseudocode Go hasil lifting ARM64 untuk seluruh fungsi ter-disasm (pseudo-generated: verify).',
+    '99_skeleton/INDEX.md': 'Indeks seluruh paket skeleton beserta jumlah fungsi dan status lifting (lifted/partial/stub).',
     'pseudo_functions.json': 'Data terstruktur CFG basic block, ekspresi, panggilan, dan struktur kontrol beserta confidence.',
     'skeleton/': 'go.mod, file .go ber-pseudocode hasil lifting per paket, dan skeleton assembly _arm64.s.',
   };
@@ -694,7 +755,11 @@ export async function generateGoExportZip(
       signaturesWithReturns: sigsWithReturns,
       signaturesUnavailable: sigsUnavailable,
       signaturesUnknownParams: sigsUnknownParams,
+      signatureStats,
       signaturesCauseBreakdown: summary.signaturesCauseBreakdown,
+      dataWindowsDereferenced: summary.staticData.sliceDerefsCount + summary.staticData.pointerDerefsCount,
+      largeArrays: summary.staticData.largeArraysCount,
+      stringChunks: stringChunksCount,
       staticSliceDerefs: summary.staticData.sliceDerefsCount,
       liftedFunctions: liftStats.liftedFunctions,
       totalBasicBlocks: liftStats.totalBasicBlocks,
@@ -736,7 +801,7 @@ export async function generateGoExportZip(
       staticData: '09_data_sections.md',
       stringsXref: 'strings_xref.json',
       disasm: 'disasm_resolved.md',
-      skeleton: 'skeleton/',
+      skeleton: '99_skeleton/INDEX.md',
     },
     agentHints:
       'Mulai dari 00_START_HERE.md lalu cek packages.json, types.json, 06_itab.md (bila ada), signatures.json, constants.json, dan 09_data_sections.md sebelum membuka big file disasm_resolved.md/.txt.',
@@ -831,19 +896,42 @@ export async function generateGoExportZip(
   zip.file('disasm_resolved.md', buildDisasmMarkdown(summary, disasms));
   zip.file('disasm_resolved.txt', buildDisasmText(summary, disasms));
 
-  const disasmByAddr = new Map<number, DisasmFunctionResult>();
-  for (const d of disasms) disasmByAddr.set(d.symbolAddress, d);
+
+  const tier1Pkgs = summary.packages.filter(
+    (p) => classifyGoPackageTier(p.name, summary.buildInfo.mainPath, summary.buildInfo.modules) === 1,
+  );
+  const otherPkgs = summary.packages.filter(
+    (p) => classifyGoPackageTier(p.name, summary.buildInfo.mainPath, summary.buildInfo.modules) !== 1,
+  );
+  // Always include EVERY Tier 1 package plus top other packages
+  const pkgList = [...tier1Pkgs, ...otherPkgs.slice(0, 120)];
+  let skeletonFunctions = 0;
+  const skelIndexLines: string[] = [
+    `# Skeleton Index — ${summary.fileName}`,
+    '',
+    `- **Total Paket Skeleton**: ${pkgList.length} (Tier 1: ${tier1Pkgs.length})`,
+    '',
+    '| Paket | Tier | File Skeleton | Fungsi | Lifted | Status |',
+    '| --- | --- | --- | --- | --- | --- |',
+  ];
 
   const skeleton = zip.folder('skeleton');
   if (skeleton) {
     skeleton.file('go.mod', buildGoMod(summary));
-    const pkgList = summary.packages.slice(0, 150);
     for (const pkg of pkgList) {
       const base = sanitizePkgFileBase(pkg.name);
+      const tier = classifyGoPackageTier(pkg.name, summary.buildInfo.mainPath, summary.buildInfo.modules);
+      const liftedCnt = pkg.symbols.filter((s) => liftedByAddr.has(s.address)).length;
+      const status = liftedCnt === pkg.funcCount && pkg.funcCount > 0 ? 'lifted' : liftedCnt > 0 ? 'partial' : 'stub';
       skeleton.file(`${base}.go`, buildPackageGoStub(pkg, liftedByAddr));
       skeleton.file(`${base}_arm64.s`, buildPackageAsmStub(pkg, disasmByAddr));
+      skeletonFunctions += pkg.funcCount;
+      skelIndexLines.push(
+        `| \`${pkg.name}\` | T${tier} | \`skeleton/${base}.go\` | ${pkg.funcCount} | ${liftedCnt} | ${status} |`,
+      );
     }
   }
+  zip.file('99_skeleton/INDEX.md', skelIndexLines.join('\n') + '\n');
 
   const pseudoMdLines: string[] = [
     `# Pseudocode Go (Lifting ARM64) — ${summary.fileName}`,

@@ -35,7 +35,9 @@ const DUMPABLE_SECTIONS = new Set([
 ]);
 
 const MAX_WINDOW_BYTES = 256;
-const MAX_SYMBOL_WINDOWS = 200;
+const MAX_SLICE_DEREF_BYTES = 4096;
+const MAX_SECTION_DUMP_BYTES = 64 * 1024;
+const MAX_SYMBOL_WINDOWS = 240;
 const MAX_SCAN_INSNS_PER_FUNC = 600;
 
 function bytesToHexAscii(slice: Uint8Array): { hexPreview: string; asciiPreview: string } {
@@ -184,6 +186,9 @@ export function extractGoStaticData(
       symbols: [],
       symbolWindows: [],
       sliceDerefsCount: 0,
+      largeArraysCount: 0,
+      pointerDerefsCount: 0,
+      validationFailures: {},
       note: 'Tidak ada section .rodata/.data yang ditemukan pada ELF.',
       warning: 'Tidak ada section .rodata/.data yang ditemukan pada ELF.',
     };
@@ -283,7 +288,9 @@ export function extractGoStaticData(
           targetOff < elf.bytes.length
         ) {
           const targetMaxSec = Math.max(0, targetSec.addr + targetSec.size - ptr);
-          const derefLen = Math.min(len, MAX_WINDOW_BYTES, targetMaxSec, elf.bytes.length - targetOff);
+          const secUsed = sectionDumpedBytes.get(targetSec.name) ?? 0;
+          const secAvail = Math.max(0, MAX_SECTION_DUMP_BYTES - secUsed);
+          const derefLen = Math.min(len, MAX_SLICE_DEREF_BYTES, secAvail, targetMaxSec, elf.bytes.length - targetOff);
           if (derefLen > 0) {
             const targetBytes = elf.bytes.subarray(targetOff, targetOff + derefLen);
             let printable = 0;
@@ -293,6 +300,8 @@ export function extractGoStaticData(
             }
             const isPrintable = printable >= Math.ceil(targetBytes.length * 0.8);
             const deref = bytesToHexAscii(targetBytes);
+            sectionDumpedBytes.set(targetSec.name, secUsed + derefLen);
+            if (len > MAX_WINDOW_BYTES) largeArraysCount++;
             sliceInfo = {
               ptr,
               len,
@@ -308,6 +317,32 @@ export function extractGoStaticData(
       }
     }
 
+    // 1-level pointer dereference when not already decoded as a Go slice header
+    let dereferencedHex: string | undefined;
+    let dereferencedPtr: number | undefined;
+    let dereferencedNote: string | undefined;
+    if (!sliceInfo && off + 8 <= elf.bytes.length && vaddr % 8 === 0) {
+      const ptr1 = safeToNumber(elf.view.getBigUint64(off, elf.header.littleEndian));
+      if (ptr1 > 0 && isVaddrInPtLoad(ptr1, elf.programHeaders)) {
+        const tSec = findSectionByVaddr(ptr1, elf.sections);
+        const tOff = vaddrToOffset(ptr1, elf.programHeaders, elf.sections);
+        if (tSec && DUMPABLE_SECTIONS.has(tSec.name) && tOff !== null && tOff >= 0 && tOff < elf.bytes.length) {
+          const tMax = Math.max(0, tSec.addr + tSec.size - ptr1);
+          const pLen = Math.min(MAX_WINDOW_BYTES, tMax, elf.bytes.length - tOff);
+          if (pLen > 0) {
+            dereferencedPtr = ptr1;
+            dereferencedHex = bytesToHexAscii(elf.bytes.subarray(tOff, tOff + pLen)).hexPreview;
+            dereferencedNote = `1-level ptr -> ${tSec.name} (${pLen}B)`;
+            pointerDerefsCount++;
+          }
+        } else {
+          bumpFail('out_of_segment');
+        }
+      } else if (ptr1 > 0) {
+        bumpFail('invalid_ptr');
+      }
+    }
+
     return {
       name,
       vaddr,
@@ -319,6 +354,7 @@ export function extractGoStaticData(
       asciiPreview,
       ...(refBy && refBy.length > 0 ? { referencedBy: refBy } : {}),
       ...(sliceInfo ? { slice: sliceInfo } : {}),
+      ...(dereferencedHex ? { dereferencedHex, dereferencedPtr, dereferencedNote } : {}),
     };
   };
 
@@ -338,6 +374,11 @@ export function extractGoStaticData(
 
   const symbolWindows: GoGlobalDataWindow[] = [];
   const usedAddrs = new Set<number>();
+  const sectionDumpedBytes = new Map<string, number>();
+  const validationFailures: Record<string, number> = {};
+  const bumpFail = (k: string) => { validationFailures[k] = (validationFailures[k] ?? 0) + 1; };
+  let largeArraysCount = 0;
+  let pointerDerefsCount = 0;
 
   for (const [addr, refSet] of rankedTier1) {
     if (symbolWindows.length >= MAX_SYMBOL_WINDOWS) break;
@@ -371,6 +412,9 @@ export function extractGoStaticData(
     symbols: symbolWindows,
     symbolWindows,
     sliceDerefsCount,
+    largeArraysCount,
+    pointerDerefsCount,
+    validationFailures,
     note,
   };
 }
