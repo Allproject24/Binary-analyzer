@@ -417,17 +417,184 @@ function buildTypesJson(summary: GoAnalysisSummary) {
   }));
 }
 
-function buildSignaturesJson(summary: GoAnalysisSummary) {
-  return summary.goSignatures.map((sig) => ({
-    func: sig.func,
-    pkg: sig.pkg,
-    addr: formatHex(sig.addr),
-    argsSize: sig.argsSize,
-    params: sig.params,
-    returns: sig.returns,
-    ...(sig.source ? { source: sig.source } : {}),
-    ...(sig.reason ? { reason: sig.reason } : {}),
-  }));
+function inferSigFromDisasm(
+  sig: GoAnalysisSummary['goSignatures'][number],
+  fn: DisasmFunctionResult | undefined,
+): {
+  params: Array<{ name: string; typ: string; source?: string; confidence?: string; reason?: string }> | null;
+  returns: Array<{ typ: string; source?: string; confidence?: string; reason?: string }> | null;
+  inferredFromProlog: boolean;
+  inferredFromCallsite: boolean;
+  reason?: string;
+} {
+  const hasFuncType = Boolean(sig.source && sig.source.includes('funcType'));
+  if (hasFuncType || !fn || fn.instructions.length === 0) {
+    return {
+      params: sig.params
+        ? sig.params.map((p) => ({
+            ...p,
+            source: hasFuncType ? 'funcType' : p.typ === 'unknown' ? 'unknown' : 'receiver',
+          }))
+        : null,
+      returns: sig.returns
+        ? sig.returns.map((r) => ({ ...r, source: hasFuncType ? 'funcType' : 'unknown' }))
+        : null,
+      inferredFromProlog: false,
+      inferredFromCallsite: false,
+      reason: sig.reason,
+    };
+  }
+
+  const head = fn.instructions.slice(0, 20);
+  const inferredParams: Array<{ name: string; typ: string; source: string; confidence: string; reason: string }> = [];
+  let inferredFromProlog = false;
+  let inferredFromCallsite = false;
+
+  for (let r = 0; r < 6; r++) {
+    const xr = new RegExp(`\\b[xw]${r}\\b`, 'i');
+    const derefRe = new RegExp(`\\[\\s*x${r}\\b`, 'i');
+    const usedInHead = head.some((ins) => xr.test(ins.opStr));
+    if (!usedInHead) continue;
+    const derefHit = head.find(
+      (ins) => /^(ldr|ldrb|ldrh|ldp|str|strb|strh|stp)$/i.test(ins.mnemonic) && derefRe.test(ins.opStr),
+    );
+    if (derefHit) {
+      inferredParams.push({
+        name: `arg${r}`,
+        typ: 'unsafe.Pointer',
+        source: 'prolog',
+        confidence: 'medium',
+        reason: `prolog: ${derefHit.mnemonic} ${derefHit.opStr}`,
+      });
+      inferredFromProlog = true;
+      continue;
+    }
+    const callHit = head.find((ins) => /^(bl|blr)$/i.test(ins.mnemonic));
+    const arithHit = head.find(
+      (ins) => /^(add|sub|mul|and|orr|eor|cmp|lsl|lsr)$/i.test(ins.mnemonic) && xr.test(ins.opStr),
+    );
+    if (arithHit) {
+      const is32 = new RegExp(`\\bw${r}\\b`, 'i').test(arithHit.opStr);
+      inferredParams.push({
+        name: `arg${r}`,
+        typ: is32 ? 'uint32' : 'uint64',
+        source: 'prolog',
+        confidence: 'low',
+        reason: `prolog: ${arithHit.mnemonic} ${arithHit.opStr}`,
+      });
+      inferredFromProlog = true;
+    } else if (callHit) {
+      inferredParams.push({
+        name: `arg${r}`,
+        typ: 'uintptr',
+        source: 'callsite',
+        confidence: 'low',
+        reason: `callsite: diteruskan sebelum ${callHit.mnemonic}`,
+      });
+      inferredFromCallsite = true;
+    }
+  }
+
+  let inferredReturns: Array<{ typ: string; source: string; confidence: string; reason: string }> | null =
+    sig.returns ? sig.returns.map((r) => ({ ...r, source: 'funcType' })) : null;
+  if (inferredReturns === null) {
+    const retIdx = fn.instructions.findIndex((ins) => ins.mnemonic.toLowerCase() === 'ret');
+    if (retIdx > 0) {
+      const tail = fn.instructions.slice(Math.max(0, retIdx - 4), retIdx);
+      const writesX0 = tail.find((ins) => /^\s*[xw]0\b/i.test(ins.opStr));
+      if (writesX0) {
+        const isPtrRet = /^(ldr|adrp|adr)$/i.test(writesX0.mnemonic);
+        inferredReturns = [
+          {
+            typ: isPtrRet ? 'unsafe.Pointer' : 'uint64',
+            source: 'prolog',
+            confidence: 'low',
+            reason: `pre-RET: ${writesX0.mnemonic} ${writesX0.opStr}`,
+          },
+        ];
+        inferredFromProlog = true;
+      } else {
+        inferredReturns = [];
+      }
+    }
+  }
+
+  const finalParams =
+    inferredParams.length > 0
+      ? inferredParams
+      : sig.params
+        ? sig.params.map((p) => ({ ...p, source: 'unknown' }))
+        : null;
+
+  return {
+    params: finalParams,
+    returns: inferredReturns,
+    inferredFromProlog,
+    inferredFromCallsite,
+    reason: sig.reason,
+  };
+}
+
+function buildEnrichedSignatures(
+  summary: GoAnalysisSummary,
+  disasmByAddr: Map<number, DisasmFunctionResult>,
+) {
+  let withParams = 0;
+  let withReturns = 0;
+  let unknownParams = 0;
+  let unknownReturns = 0;
+  let resolvedTypes = 0;
+  let inferredFromProlog = 0;
+  let inferredFromCallsite = 0;
+  let inferenceUsed = 0;
+
+  const entries = summary.goSignatures.map((sig) => {
+    const enriched = inferSigFromDisasm(sig, disasmByAddr.get(sig.addr));
+    if (enriched.inferredFromProlog) inferredFromProlog++;
+    if (enriched.inferredFromCallsite) inferredFromCallsite++;
+    if (enriched.inferredFromProlog || enriched.inferredFromCallsite) inferenceUsed++;
+
+    if (enriched.params && enriched.params.length > 0) withParams++;
+    if (enriched.returns && enriched.returns.length > 0) withReturns++;
+    if (enriched.returns === null) unknownReturns++;
+    if (enriched.params) {
+      for (const p of enriched.params) {
+        if (p.typ === 'unknown' || p.typ.startsWith('unknown(')) unknownParams++;
+        else resolvedTypes++;
+      }
+    }
+    if (enriched.returns) {
+      for (const r of enriched.returns) {
+        if (r.typ !== 'unknown') resolvedTypes++;
+      }
+    }
+
+    return {
+      func: sig.func,
+      pkg: sig.pkg,
+      addr: formatHex(sig.addr),
+      argsSize: sig.argsSize,
+      params: enriched.params,
+      returns: enriched.returns,
+      ...(sig.source ? { source: sig.source } : {}),
+      ...(enriched.reason ? { reason: enriched.reason } : {}),
+    };
+  });
+
+  return {
+    entries,
+    stats: {
+      total: entries.length,
+      withReturns,
+      withParams,
+      resolvedTypes,
+      unknownParams,
+      unknownReturns,
+      inferenceUsed,
+      inferredFromProlog,
+      inferredFromCallsite,
+    },
+  };
 }
 
 function buildConstantsJson(disasms: DisasmFunctionResult[], mainPath: string, modules: GoAnalysisSummary['buildInfo']['modules']) {
@@ -616,46 +783,14 @@ export async function generateGoExportZip(
   const liftedByAddr = new Map<number, LiftedFunction>();
   for (const lf of liftedFuncs) liftedByAddr.set(lf.addr, lf);
   const truncatedStringsCount = stringsXrefFull.filter((s) => s.truncated).length;
-  const sigsWithParams = summary.goSignatures.filter((s) => s.params !== null && s.params.length > 0).length;
-  const sigsWithReturns = summary.goSignatures.filter((s) => s.returns !== null && s.returns.length > 0).length;
-  const sigsUnavailable = summary.goSignatures.filter((s) => s.params === null && s.returns === null).length;
-  const sigsUnknownParams = summary.goSignatures.reduce(
-    (acc, s) => acc + (s.params ? s.params.filter((p) => p.typ === 'unknown' || p.typ.startsWith('unknown(')).length : 0),
-    0,
-  );
-  const sigsUnknownReturns = summary.goSignatures.filter((s) => s.returns === null).length;
-  const sigsResolvedTypes = summary.goSignatures.reduce(
-    (acc, s) =>
-      acc +
-      (s.params ? s.params.filter((p) => p.typ !== 'unknown' && !p.typ.startsWith('unknown(')).length : 0) +
-      (s.returns ? s.returns.filter((r) => r.typ !== 'unknown').length : 0),
-    0,
-  );
-  // Count generic register-deref inference hits on disassembled functions missing funcType
   const disasmByAddr = new Map<number, DisasmFunctionResult>();
   for (const d of disasms) disasmByAddr.set(d.symbolAddress, d);
-  let inferenceUsed = 0;
-  for (const sig of summary.goSignatures) {
-    if (sig.source && sig.source.includes('funcType')) continue;
-    const fn = disasmByAddr.get(sig.addr);
-    if (!fn || fn.instructions.length === 0) continue;
-    const head = fn.instructions.slice(0, 12);
-    const hasRegDeref = head.some(
-      (ins) =>
-        /^(ldr|ldrb|ldrh|str|strb|strh)$/i.test(ins.mnemonic) &&
-        /\[\s*x[0-7]/i.test(ins.opStr),
-    );
-    if (hasRegDeref) inferenceUsed++;
-  }
-  const signatureStats = {
-    total: summary.goSignatures.length,
-    withReturns: sigsWithReturns,
-    withParams: sigsWithParams,
-    resolvedTypes: sigsResolvedTypes,
-    unknownParams: sigsUnknownParams,
-    unknownReturns: sigsUnknownReturns,
-    inferenceUsed,
-  };
+  const enrichedSigs = buildEnrichedSignatures(summary, disasmByAddr);
+  const signatureStats = enrichedSigs.stats;
+  const sigsWithParams = signatureStats.withParams;
+  const sigsWithReturns = signatureStats.withReturns;
+  const sigsUnknownParams = signatureStats.unknownParams;
+  const sigsUnavailable = enrichedSigs.entries.filter((s) => s.params === null && s.returns === null).length;
   const stringChunksCount = stringsXrefFull.filter((s) => 'chunks' in s).length;
   const optionalNotes = summary.optionalNotes ?? [];
   const allWarnings = [...summary.warnings, ...extraWarnings, ...optionalNotes];
@@ -695,6 +830,9 @@ export async function generateGoExportZip(
     largeArrays: summary.staticData.largeArraysCount,
     stringChunks: stringChunksCount,
     staticSliceDerefsCount: summary.staticData.sliceDerefsCount,
+    sliceDiagnostics: summary.staticData.sliceDiagnostics ?? null,
+    nonStructTypesCount: summary.itabExtras.nonStructTypes.length,
+    itabTruncated: summary.itabExtras.truncated,
     liftingStats: liftStats,
     ...(summary.itabExtras.sourceStats ? { itabSourceStats: summary.itabExtras.sourceStats } : {}),
     disassembledFunctions: disasms.length,
@@ -716,6 +854,8 @@ export async function generateGoExportZip(
     'callgraph.json': 'Graf pemanggilan fungsi (nodes dan edges).',
     'packages.json': 'Daftar paket dan file sumber beserta jumlah fungsi.',
     'types.json': 'Definisi struct dan field Go hasil ekstraksi.',
+    '05_named_types.json': 'Tipe non-struct Go (alias, named primitive, slice, array, map, chan, func, interface, ptr).',
+    '05_types_nonstruct.md': 'Ringkasan markdown tipe non-struct Go.',
     '06_itab.json': 'Peta implementasi interface -> tipe konkret (runtime.itabTable / itablinks / structural-scan) beserta alasan per sumber.',
     '06_itab.md': 'Ringkasan tabel itab (interface -> concrete type) dan hasil pencarian tiap sumber.',
     ...(nonStructFiles.length > 0
@@ -858,7 +998,40 @@ export async function generateGoExportZip(
   zip.file('callgraph.json', JSON.stringify(callGraphJson, null, 2));
   zip.file('packages.json', JSON.stringify(packagesJson, null, 2));
   zip.file('types.json', JSON.stringify(buildTypesJson(summary), null, 2));
-  zip.file('signatures.json', JSON.stringify(buildSignaturesJson(summary), null, 2));
+  zip.file(
+    '05_named_types.json',
+    JSON.stringify(
+      {
+        count: summary.itabExtras.nonStructTypes.length,
+        entries: summary.itabExtras.nonStructTypes.map((t) => ({
+          kind: t.kind,
+          name: t.fullName,
+          pkgPath: t.pkgPath,
+          size: t.size,
+          detail: t.detail,
+          typeOffset: `0x${t.typeOffset.toString(16)}`,
+        })),
+      },
+      null,
+      2,
+    ),
+  );
+  zip.file(
+    '05_types_nonstruct.md',
+    [
+      `# Tipe Non-Struct Go — ${summary.fileName}`,
+      '',
+      `- **Total**: ${summary.itabExtras.nonStructTypes.length}`,
+      '',
+      '| Tipe | Kind | Package | Size (B) | Detail |',
+      '| --- | --- | --- | --- | --- |',
+      ...summary.itabExtras.nonStructTypes.slice(0, 500).map(
+        (t) => `| \`${t.fullName}\` | ${t.kind} | \`${t.pkgPath}\` | ${t.size} | \`${t.detail}\` |`,
+      ),
+      '',
+    ].join('\n'),
+  );
+  zip.file('signatures.json', JSON.stringify(enrichedSigs.entries, null, 2));
   zip.file('constants.json', JSON.stringify(constantsBuilt.data, null, 2));
   zip.file('09_data_sections.json', JSON.stringify(summary.staticData, null, 2));
   for (const chunk of staticMdChunks) {
@@ -873,6 +1046,9 @@ export async function generateGoExportZip(
       {
         available: summary.itabExtras.itabAvailable,
         total: summary.itabExtras.itabs.length,
+        totalFound: summary.itabExtras.totalFound,
+        limit: summary.itabExtras.limit,
+        truncated: summary.itabExtras.truncated,
         uniquePairs: uniqueItabPairs,
         sourceStats: summary.itabExtras.sourceStats ?? null,
         entries: summary.itabExtras.itabs.map((it) => ({

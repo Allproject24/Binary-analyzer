@@ -133,6 +133,9 @@ export function extractGoItabAndNonStructTypes(
       itabs: [],
       nonStructTypes: [],
       itabAvailable: false,
+      truncated: false,
+      limit: MAX_ITABS,
+      totalFound: 0,
       sourceStats: stats,
       warning: 'itab tidak tersedia: metadata types/moduledata belum ditemukan.',
     };
@@ -144,6 +147,7 @@ export function extractGoItabAndNonStructTypes(
   const etypes = diag.etypesVaddr;
 
   const itabs: GoItabEntry[] = [];
+  let totalFound = 0;
   const seenItab = new Set<number>();
 
   // --- Source 1: runtime.itabTable (Go 1.20+) ---
@@ -163,6 +167,7 @@ export function extractGoItabAndNonStructTypes(
           if (decoded) {
             seenItab.add(entryPtr);
             itabs.push(decoded);
+            totalFound++;
             itabTableFound++;
           }
         }
@@ -226,6 +231,7 @@ export function extractGoItabAndNonStructTypes(
           if (decoded) {
             seenItab.add(itabPtr);
             itabs.push(decoded);
+            totalFound++;
             itablinksFound++;
           }
         }
@@ -261,6 +267,7 @@ export function extractGoItabAndNonStructTypes(
         if (decoded) {
           seenItab.add(candVa);
           itabs.push(decoded);
+          totalFound++;
           structuralScanFound++;
         }
       }
@@ -288,7 +295,7 @@ export function extractGoItabAndNonStructTypes(
       if (typeVa < typesBase || typeVa >= etypes || seenType.has(typeVa)) continue;
       const insp = inspectType(mem, typesBase, typeVa, false);
       if (insp.failure || insp.kind === KIND_STRUCT) continue;
-      if (!insp.name || insp.name.startsWith('*') || insp.name.startsWith('[')) continue;
+      if (!insp.name && insp.kind < 17) continue;
 
       const kindName = KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`;
       let detail = kindName;
@@ -302,7 +309,7 @@ export function extractGoItabAndNonStructTypes(
         }
       }
 
-      const rawName = insp.name;
+      const rawName = insp.name || (KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`);
       const dotIdx = rawName.lastIndexOf('.');
       const pkgPath = dotIdx > 0 ? rawName.slice(0, dotIdx) : 'builtin';
       seenType.add(typeVa);
@@ -328,10 +335,14 @@ export function extractGoItabAndNonStructTypes(
   };
 
   const itabAvailable = itabs.length > 0;
+  const truncated = itabs.length >= MAX_ITABS;
   return {
     itabs,
     nonStructTypes,
     itabAvailable,
+    truncated,
+    limit: MAX_ITABS,
+    totalFound,
     sourceStats,
     warning: itabAvailable
       ? undefined

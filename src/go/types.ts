@@ -218,8 +218,25 @@ export interface GoSliceDerefInfo {
   dereferencedSize: number;
   dereferencedHex: string;
   asciiPreview?: string;
+  depth?: number;
   truncated: boolean;
   note: string;
+}
+
+export interface GoSliceDiagSample {
+  addr: number;
+  word0: string;
+  word1: string;
+  word2: string;
+  reason: string;
+}
+
+export interface GoSliceDiagnostics {
+  symbolsInspected: number;
+  alignedCandidates: number;
+  patternMatched: number;
+  rejections: Record<string, number>;
+  samples: GoSliceDiagSample[];
 }
 
 export interface GoGlobalDataWindow {
@@ -236,6 +253,9 @@ export interface GoGlobalDataWindow {
   dereferencedHex?: string;
   dereferencedPtr?: number;
   dereferencedNote?: string;
+  word0?: string;
+  word1?: string;
+  word2?: string;
 }
 
 export interface GoStaticDataSummary {
@@ -246,11 +266,20 @@ export interface GoStaticDataSummary {
   largeArraysCount: number;
   pointerDerefsCount: number;
   validationFailures: Record<string, number>;
+  sliceDiagnostics?: GoSliceDiagnostics;
   note?: string;
   warning?: string;
 }
 
 export interface GoDisasmTierStats {
+  tier1aEligible: number;
+  tier1aDisassembled: number;
+  tier1aTruncated: number;
+  tier1aInsns: number;
+  tier1bEligible: number;
+  tier1bDisassembled: number;
+  tier1bTruncated: number;
+  tier1bInsns: number;
   tier1Eligible: number;
   tier1Disassembled: number;
   tier1Truncated: number;
@@ -299,6 +328,9 @@ export interface GoItabAndExtrasResult {
   itabs: GoItabEntry[];
   nonStructTypes: GoNonStructType[];
   itabAvailable: boolean;
+  truncated: boolean;
+  limit: number;
+  totalFound: number;
   sourceStats?: GoItabSourceStats;
   warning?: string;
 }

@@ -668,7 +668,7 @@ export class GoApp {
   }
 
   private async handleExportGoZip(): Promise<void> {
-    this.host.setBusy(true, 'Menyusun urutan tier prioritas Go…', 8);
+    this.host.setBusy(true, 'Menyusun urutan sub-tier prioritas Go…', 6);
     try {
       const sel = selectTieredGoFunctions(
         this.file.summary,
@@ -681,145 +681,128 @@ export class GoApp {
       const extraWarnings: string[] = [];
       if (sel.warning) extraWarnings.push(sel.warning);
 
-      // Tier 1: MUST complete in full; expand instruction budget if needed
-      const tier1Budget = Math.min(
+      const runBatch = async (
+        addrs: number[],
+        perFunc: number,
+        budget: number,
+        label: string,
+        pct: number,
+      ): Promise<{ count: number; insns: number }> => {
+        if (addrs.length === 0 || budget <= 64) return { count: 0, insns: 0 };
+        this.host.updateProgress(`${label} (${addrs.length} fungsi)…`, pct);
+        const r = await this.host.sendWorker({
+          type: 'DISASM_BATCH',
+          mode: 'go',
+          requestId: this.host.nextReqId(),
+          fileId: this.file.fileId,
+          addresses: addrs,
+          maxInstructionsPerFunc: perFunc,
+          maxTotalInstructions: budget,
+        });
+        let insns = 0;
+        let count = 0;
+        if (r.type === 'DISASM_BATCH_DONE') {
+          count = r.results.length;
+          for (const fn of r.results) {
+            this.file.disasmCache.set(fn.symbolAddress, fn);
+            allResults.push(fn);
+            insns += fn.insnCount;
+          }
+          for (const sx of r.allStringsXref) allStringsXref.push(sx);
+        }
+        return { count, insns };
+      };
+
+      // Tier 1a: main + local/replace modules (guaranteed full up to MAX_TIER1_SAFE_INSNS = 800,000)
+      const t1aBudget = Math.min(
         MAX_TIER1_SAFE_INSNS,
-        Math.max(
-          DEFAULT_MAX_PRIORITY_INSNS,
-          sel.tier1.length * DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
-        ),
+        Math.max(DEFAULT_MAX_PRIORITY_INSNS, sel.tier1a.length * DEFAULT_MAX_TIER1_INSNS_PER_FUNC),
       );
-      let tier1Insns = 0;
-      let tier1Disassembled = 0;
+      const t1a = await runBatch(
+        sel.tier1a,
+        DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
+        t1aBudget,
+        'Disassembly Tier 1a (main/lokal)',
+        16,
+      );
 
-      if (sel.tier1.length > 0) {
-        this.host.updateProgress(
-          `Disassembly Tier 1 (${sel.tier1.length} fungsi aplikasi/protokol)…`,
-          18,
-        );
-        const r1 = await this.host.sendWorker({
-          type: 'DISASM_BATCH',
-          mode: 'go',
-          requestId: this.host.nextReqId(),
-          fileId: this.file.fileId,
-          addresses: sel.tier1,
-          maxInstructionsPerFunc: DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
-          maxTotalInstructions: tier1Budget,
-        });
-        if (r1.type === 'DISASM_BATCH_DONE') {
-          tier1Disassembled = r1.results.length;
-          for (const fn of r1.results) {
-            this.file.disasmCache.set(fn.symbolAddress, fn);
-            allResults.push(fn);
-            tier1Insns += fn.insnCount;
-          }
-          for (const sx of r1.allStringsXref) allStringsXref.push(sx);
-        }
-      }
-
-      const effectiveTotalBudget = Math.max(DEFAULT_MAX_PRIORITY_INSNS, tier1Insns);
-      let remainingInsns = Math.max(0, effectiveTotalBudget - tier1Insns);
+      let totalBudget = Math.max(MAX_TIER1_SAFE_INSNS, t1a.insns);
+      let remaining = Math.max(0, totalBudget - t1a.insns);
       let tierHitLimit: string | null = null;
-      if (tier1Disassembled < sel.tier1Eligible) {
-        tierHitLimit = 'tier1_safe_cap';
+      if (t1a.count < sel.tier1aEligible) {
+        tierHitLimit = 'tier1a';
         extraWarnings.push(
-          `Batas aman instruksi ${MAX_TIER1_SAFE_INSNS} tercapai pada Tier 1 (${tier1Disassembled}/${sel.tier1Eligible} fungsi selesai).`,
-        );
-      } else if (tier1Insns > DEFAULT_MAX_PRIORITY_INSNS) {
-        tierHitLimit = 'tier1_budget_expanded';
-        extraWarnings.push(
-          `Anggaran instruksi diperluas dari ${DEFAULT_MAX_PRIORITY_INSNS} menjadi ${effectiveTotalBudget} agar seluruh Tier 1 (${tier1Disassembled}/${sel.tier1Eligible} fungsi) selesai.`,
+          `Batas aman instruksi ${MAX_TIER1_SAFE_INSNS} tercapai pada Tier 1a (${t1a.count}/${sel.tier1aEligible} fungsi selesai).`,
         );
       }
 
-      // Tier 2: protocol stdlib (net, net/http, http2, crypto/*)
-      let tier2Insns = 0;
-      let tier2Disassembled = 0;
-      if (sel.tier2.length > 0 && remainingInsns > 64) {
-        this.host.updateProgress(
-          `Disassembly Tier 2 (${sel.tier2.length} fungsi stdlib protokol)…`,
-          55,
-        );
-        const r2 = await this.host.sendWorker({
-          type: 'DISASM_BATCH',
-          mode: 'go',
-          requestId: this.host.nextReqId(),
-          fileId: this.file.fileId,
-          addresses: sel.tier2,
-          maxInstructionsPerFunc: DEFAULT_MAX_INSNS_PER_FUNC,
-          maxTotalInstructions: remainingInsns,
-        });
-        if (r2.type === 'DISASM_BATCH_DONE') {
-          tier2Disassembled = r2.results.length;
-          for (const fn of r2.results) {
-            this.file.disasmCache.set(fn.symbolAddress, fn);
-            allResults.push(fn);
-            tier2Insns += fn.insnCount;
-          }
-          for (const sx of r2.allStringsXref) allStringsXref.push(sx);
-          remainingInsns = Math.max(0, remainingInsns - tier2Insns);
-          if (tier2Disassembled < sel.tier2Eligible && remainingInsns <= 64) {
-            tierHitLimit = 'tier2';
-          }
-        }
-      } else if (sel.tier2Eligible > 0 && remainingInsns <= 64 && !tierHitLimit) {
+      // Tier 1b: third-party non-stdlib dependencies
+      const t1b = await runBatch(
+        sel.tier1b,
+        DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
+        remaining,
+        'Disassembly Tier 1b (dependensi non-stdlib)',
+        38,
+      );
+      remaining = Math.max(0, remaining - t1b.insns);
+      if (t1b.count < sel.tier1bEligible && !tierHitLimit) {
+        tierHitLimit = 'tier1b';
+      }
+
+      // Tier 2: relevant stdlib (net, http, crypto/*, encoding/*, compress/*)
+      const t2 = await runBatch(
+        sel.tier2,
+        DEFAULT_MAX_INSNS_PER_FUNC,
+        remaining,
+        'Disassembly Tier 2 (stdlib relevan)',
+        62,
+      );
+      remaining = Math.max(0, remaining - t2.insns);
+      if (t2.count < sel.tier2Eligible && remaining <= 64 && !tierHitLimit) {
         tierHitLimit = 'tier2';
       }
 
-      // Tier 3: remaining functions (runtime, internal/*, sync/*, os/*, fmt, io)
-      let tier3Insns = 0;
-      let tier3Disassembled = 0;
-      if (sel.tier3.length > 0 && remainingInsns > 64) {
-        this.host.updateProgress(
-          `Disassembly Tier 3 (${sel.tier3.length} fungsi sisa)…`,
-          78,
-        );
-        const r3 = await this.host.sendWorker({
-          type: 'DISASM_BATCH',
-          mode: 'go',
-          requestId: this.host.nextReqId(),
-          fileId: this.file.fileId,
-          addresses: sel.tier3,
-          maxInstructionsPerFunc: DEFAULT_MAX_INSNS_PER_FUNC,
-          maxTotalInstructions: remainingInsns,
-        });
-        if (r3.type === 'DISASM_BATCH_DONE') {
-          tier3Disassembled = r3.results.length;
-          for (const fn of r3.results) {
-            this.file.disasmCache.set(fn.symbolAddress, fn);
-            allResults.push(fn);
-            tier3Insns += fn.insnCount;
-          }
-          for (const sx of r3.allStringsXref) allStringsXref.push(sx);
-          remainingInsns = Math.max(0, remainingInsns - tier3Insns);
-          if (tier3Disassembled < sel.tier3Eligible && remainingInsns <= 64) {
-            tierHitLimit = 'tier3';
-          }
-        }
-      } else if (sel.tier3Eligible > 0 && remainingInsns <= 64 && !tierHitLimit) {
+      // Tier 3: remaining functions
+      const t3 = await runBatch(
+        sel.tier3,
+        DEFAULT_MAX_INSNS_PER_FUNC,
+        remaining,
+        'Disassembly Tier 3 (sisanya)',
+        80,
+      );
+      remaining = Math.max(0, remaining - t3.insns);
+      if (t3.count < sel.tier3Eligible && remaining <= 64 && !tierHitLimit) {
         tierHitLimit = 'tier3';
       }
 
       const tierStats: GoDisasmTierStats = {
+        tier1aEligible: sel.tier1aEligible,
+        tier1aDisassembled: t1a.count,
+        tier1aTruncated: Math.max(0, sel.tier1aEligible - t1a.count),
+        tier1aInsns: t1a.insns,
+        tier1bEligible: sel.tier1bEligible,
+        tier1bDisassembled: t1b.count,
+        tier1bTruncated: Math.max(0, sel.tier1bEligible - t1b.count),
+        tier1bInsns: t1b.insns,
         tier1Eligible: sel.tier1Eligible,
-        tier1Disassembled,
-        tier1Truncated: Math.max(0, sel.tier1Eligible - tier1Disassembled),
-        tier1Insns,
+        tier1Disassembled: t1a.count + t1b.count,
+        tier1Truncated: Math.max(0, sel.tier1Eligible - (t1a.count + t1b.count)),
+        tier1Insns: t1a.insns + t1b.insns,
         tier2Eligible: sel.tier2Eligible,
-        tier2Disassembled,
-        tier2Truncated: Math.max(0, sel.tier2Eligible - tier2Disassembled),
-        tier2Insns,
+        tier2Disassembled: t2.count,
+        tier2Truncated: Math.max(0, sel.tier2Eligible - t2.count),
+        tier2Insns: t2.insns,
         tier3Eligible: sel.tier3Eligible,
-        tier3Disassembled,
-        tier3Truncated: Math.max(0, sel.tier3Eligible - tier3Disassembled),
-        tier3Insns,
-        totalBudgetInsns: effectiveTotalBudget,
+        tier3Disassembled: t3.count,
+        tier3Truncated: Math.max(0, sel.tier3Eligible - t3.count),
+        tier3Insns: t3.insns,
+        totalBudgetInsns: totalBudget,
         tierHitLimit,
       };
 
-      if (tierHitLimit === 'tier2' || tierHitLimit === 'tier3') {
+      if (tierHitLimit && tierHitLimit !== 'tier1a') {
         extraWarnings.push(
-          `Anggaran instruksi ${effectiveTotalBudget} tercapai pada ${tierHitLimit} (Tier 1: ${tier1Disassembled}/${sel.tier1Eligible}, Tier 2: ${tier2Disassembled}/${sel.tier2Eligible}, Tier 3: ${tier3Disassembled}/${sel.tier3Eligible}).`,
+          `Anggaran instruksi ${totalBudget} tercapai pada ${tierHitLimit} (1a: ${t1a.count}/${sel.tier1aEligible}, 1b: ${t1b.count}/${sel.tier1bEligible}, T2: ${t2.count}/${sel.tier2Eligible}, T3: ${t3.count}/${sel.tier3Eligible}).`,
         );
       }
 
