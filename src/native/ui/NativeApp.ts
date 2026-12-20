@@ -106,6 +106,8 @@ export class NativeApp {
   private detailHint: UnifiedSymbol | null = null;
   private loadedItems: Array<UnifiedSymbol | CrossFileSearchResult> = [];
   private renderedCount = 0;
+  /** Kunci fileId:alamat fungsi yang sudah dicoba di-disasm ulang penuh saat ekspor. */
+  private readonly fullDisasmTried = new Set<string>();
   private isDisasmLoading = false;
   private selectedCategory = '';
   private selectedKind = '';
@@ -1018,68 +1020,91 @@ export class NativeApp {
     this.setupInfiniteScroll();
   }
 
-  private getRelevantFuncAddresses(maxFuncs = 200): {
+  private getRelevantFuncAddresses(maxFuncs = 300): {
     addresses: number[];
     totalCandidates: number;
     capped: boolean;
   } {
-    const validFuncs = this.file.summary.symbols.filter((s) => s.kind === 'FUNC');
+    const summary = this.file.summary;
+    const validFuncs = summary.symbols.filter((s) => s.kind === 'FUNC');
     const validFuncSet = new Set(validFuncs.map((s) => s.address));
+    const symByAddr = new Map(validFuncs.map((s) => [s.address, s] as const));
 
-    // Kumpulkan alamat string kategori crypto dan header/versi
+    // Kumpulkan alamat string kategori crypto (termasuk penanda JCE/JNI) dan header/versi
     const targetStrAddrs = new Set<number>();
-    for (const s of this.file.summary.rawStrings) {
+    for (const s of summary.rawStrings) {
       if (s.addr > 0 && CRYPTO_STRING_RE.test(s.text)) targetStrAddrs.add(s.addr);
     }
-    for (const h of detectHeaderVersionStrings(this.file.summary.rawStrings, 100)) {
+    for (const h of detectHeaderVersionStrings(summary.rawStrings, 100)) {
       if (h.addr > 0) targetStrAddrs.add(h.addr);
     }
 
     // Kumpulkan alamat PLT/GOT impor kategori crypto
     const cryptoImportAddrs = new Set<number>();
-    for (const imp of this.file.summary.dynamic.imports) {
+    for (const imp of summary.dynamic.imports) {
       if (classifyImportCategory(imp.name) === 'crypto') {
         if (imp.pltAddr > 0) cryptoImportAddrs.add(imp.pltAddr);
         if (imp.gotAddr > 0) cryptoImportAddrs.add(imp.gotAddr);
       }
     }
 
+    // Urutan prioritas (insertion order): inti relevan -> caller (reverse callgraph) -> cache -> top prioritas
     const chosen = new Set<number>();
-    // 1. Fungsi yang sudah ada di cache (FUNC valid)
+    const core = new Set<number>();
+
+    // 1. Fungsi FUNC valid yang mereferensi string crypto/JCE atau header/versi
+    for (const entry of summary.stringXrefGroups) {
+      if (!targetStrAddrs.has(entry.addr)) continue;
+      for (const fn of entry.functions) {
+        if (validFuncSet.has(fn.addr)) core.add(fn.addr);
+      }
+    }
+    // 2. Fungsi yang memanggil impor kripto (PLT/GOT)
+    for (const [fromStr, targets] of Object.entries(summary.callGraph.callees)) {
+      const fromAddr = Number(fromStr);
+      if (!validFuncSet.has(fromAddr)) continue;
+      if (targets.some((t) => cryptoImportAddrs.has(t))) core.add(fromAddr);
+    }
+    for (const a of core) chosen.add(a);
+
+    // 3. Caller fungsi relevan hingga kedalaman 2 (reverse callgraph); simbol JNI Java_* didahulukan
+    const callerTiers: number[][] = [[], []];
+    let frontier = Array.from(core);
+    const seenCallers = new Set<number>(core);
+    for (let depth = 0; depth < 2; depth++) {
+      const next: number[] = [];
+      for (const target of frontier) {
+        for (const caller of summary.callGraph.callers[target] ?? []) {
+          if (seenCallers.has(caller) || !validFuncSet.has(caller)) continue;
+          seenCallers.add(caller);
+          callerTiers[depth].push(caller);
+          next.push(caller);
+        }
+      }
+      frontier = next;
+    }
+    const isJni = (a: number): boolean => /^Java_/.test(symByAddr.get(a)?.fullName ?? '');
+    const jniCallers = [...callerTiers[0], ...callerTiers[1]].filter(isJni);
+    for (const a of jniCallers) chosen.add(a);
+    for (const a of callerTiers[0]) chosen.add(a);
+    for (const a of callerTiers[1]) chosen.add(a);
+
+    // 4. Fungsi yang sudah ada di cache (FUNC valid)
     for (const addr of this.file.disasmCache.keys()) {
       if (validFuncSet.has(addr)) chosen.add(addr);
     }
-    // 2. Fungsi yang mereferensi string crypto atau header/versi
-    for (const entry of this.file.summary.stringXrefGroups) {
-      if (!targetStrAddrs.has(entry.addr)) continue;
-      for (const fn of entry.functions) {
-        if (validFuncSet.has(fn.addr)) chosen.add(fn.addr);
-      }
-    }
-    // 3. Fungsi yang memanggil impor kripto (PLT/GOT)
-    for (const [fromStr, targets] of Object.entries(this.file.summary.callGraph.callees)) {
-      const fromAddr = Number(fromStr);
-      if (!validFuncSet.has(fromAddr)) continue;
-      if (targets.some((t) => cryptoImportAddrs.has(t))) chosen.add(fromAddr);
-    }
-    // 4. Top prioritas (refStrings + callees + callers)
+    // 5. Top prioritas (refStrings + callees + callers)
     const refCounts = new Map<number, number>();
-    for (const entry of this.file.summary.stringXrefGroups) {
+    for (const entry of summary.stringXrefGroups) {
       for (const fn of entry.functions) {
         refCounts.set(fn.addr, (refCounts.get(fn.addr) ?? 0) + 1);
       }
     }
-    const ranked = [...validFuncs].sort((a, b) => {
-      const sa =
-        (refCounts.get(a.address) ?? 0) * 3 +
-        (this.file.summary.callGraph.callees[a.address]?.length ?? 0) +
-        (this.file.summary.callGraph.callers[a.address]?.length ?? 0);
-      const sb =
-        (refCounts.get(b.address) ?? 0) * 3 +
-        (this.file.summary.callGraph.callees[b.address]?.length ?? 0) +
-        (this.file.summary.callGraph.callers[b.address]?.length ?? 0);
-      return sb - sa || b.size - a.size;
-    });
+    const score = (a: number): number =>
+      (refCounts.get(a) ?? 0) * 3 +
+      (summary.callGraph.callees[a]?.length ?? 0) +
+      (summary.callGraph.callers[a]?.length ?? 0);
+    const ranked = [...validFuncs].sort((a, b) => score(b.address) - score(a.address) || b.size - a.size);
     for (const s of ranked.slice(0, maxFuncs)) {
       if (chosen.size >= maxFuncs) break;
       chosen.add(s.address);
@@ -1094,14 +1119,36 @@ export class NativeApp {
     };
   }
 
+  /** Fungsi di cache yang terbaca kurang dari perkiraan ukuran simbol (mis. hasil batas lama 220 instruksi). */
+  private isCachedDisasmIncomplete(addr: number): boolean {
+    const cached = this.file.disasmCache.get(addr);
+    if (!cached) return false;
+    const sym = this.file.summary.symbols.find((s) => s.address === addr);
+    if (!sym || sym.size <= 0) return false;
+    const expected = Math.floor(sym.size / 4);
+    return expected > 0 && cached.insnCount < expected * 0.995;
+  }
+
   private async handleExportNativeZip(): Promise<void> {
-    const MAX_AUTO_FUNCS = 200;
-    const MAX_TOTAL_INSNS = 24000;
+    const MAX_AUTO_FUNCS = 300;
+    const MAX_INSNS_PER_FUNC = 4000;
+    const MAX_TOTAL_INSNS = 80000;
     this.host.setBusy(true, 'Mengidentifikasi fungsi relevan untuk auto-disasm…', 10);
     try {
       const extraWarnings: string[] = [];
       const plan = this.getRelevantFuncAddresses(MAX_AUTO_FUNCS);
-      const pendingAddrs = plan.addresses.filter((a) => !this.file.disasmCache.has(a));
+      const retried = new Set<number>();
+      const pendingAddrs = plan.addresses.filter((a) => {
+        if (!this.file.disasmCache.has(a)) return true;
+        const key = `${this.file.fileId}:${a}`;
+        // Disasm lama yang terpotong diulang sekali (tanpa batas 220 instruksi)
+        if (this.isCachedDisasmIncomplete(a) && !this.fullDisasmTried.has(key)) {
+          this.fullDisasmTried.add(key);
+          retried.add(a);
+          return true;
+        }
+        return false;
+      });
 
       if (plan.capped) {
         extraWarnings.push(
@@ -1120,7 +1167,7 @@ export class NativeApp {
           requestId: this.host.nextReqId(),
           fileId: this.file.fileId,
           addresses: pendingAddrs,
-          maxInstructionsPerFunc: 220,
+          maxInstructionsPerFunc: MAX_INSNS_PER_FUNC,
           maxTotalInstructions: MAX_TOTAL_INSNS,
         });
         if (res.type === 'DISASM_BATCH_DONE') {
@@ -1132,7 +1179,7 @@ export class NativeApp {
           }
           if (res.results.length < pendingAddrs.length) {
             extraWarnings.push(
-              `Auto-disasm parsial: ${res.results.length}/${pendingAddrs.length} fungsi selesai (batas ${MAX_TOTAL_INSNS} instruksi tercapai).`,
+              `Auto-disasm parsial: ${res.results.length}/${pendingAddrs.length} fungsi selesai (batas total ${MAX_TOTAL_INSNS} instruksi atau fungsi ditolak guard).`,
             );
           }
         }

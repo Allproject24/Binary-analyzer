@@ -12,6 +12,7 @@ import {
 } from './mappedReport';
 import {
   buildCryptoFlowAnalysis,
+  buildTruncationWarnings,
   buildFormatSpecAnalysis,
   buildSplitCryptoFlowMdFiles,
   buildSplitFormatSpecMdFiles,
@@ -727,6 +728,7 @@ function buildStartHereMd(
   dataMdFiles: string[],
   flowMdFiles: string[],
   specMdFiles: string[],
+  flowSummary?: { cryptoImportCalls: number; cryptoJniCalls: number; helperFunctions: number; constantsCount: number },
 ): string {
   const f = analysis.file;
   const topAlgos = algoPayload.detected.slice(0, 10);
@@ -775,6 +777,11 @@ function buildStartHereMd(
       const rc = fn.refStrings.length + fn.callees.length + fn.callers.length;
       lines.push(`  - \`${fn.addr}\` \`${escMdInline(fn.name)}\` (ref: ${rc})`);
     }
+  }
+  if (flowSummary) {
+    lines.push(
+      `- **Kripto**: impor native ${flowSummary.cryptoImportCalls}, via JNI/JCE (cryptoJniCalls) ${flowSummary.cryptoJniCalls}, helper ${flowSummary.helperFunctions}, konstanta ${flowSummary.constantsCount} (lihat \`11_crypto_flow.md\`)`,
+    );
   }
   lines.push(
     `- **Warnings**: ${analysis.warnings.length} diagnostic (lihat \`09_warnings.md\`)`,
@@ -893,7 +900,13 @@ export async function generateNativeExportZip(
       if (w && !analysis.warnings.includes(w)) analysis.warnings.push(w);
     }
   }
-  const flow = buildCryptoFlowAnalysis(summary, analysis, validDisasms);
+  for (const w of buildTruncationWarnings(summary, validDisasms)) {
+    if (!analysis.warnings.includes(w)) analysis.warnings.push(w);
+  }
+  const flow = buildCryptoFlowAnalysis(summary, analysis, validDisasms, rawBytes);
+  for (const w of flow.warnings) {
+    if (!analysis.warnings.includes(w)) analysis.warnings.push(w);
+  }
   const spec = buildFormatSpecAnalysis(flow);
   const flowMdFiles = buildSplitCryptoFlowMdFiles(flow);
   const specMdFiles = buildSplitFormatSpecMdFiles(spec);
@@ -989,9 +1002,9 @@ export async function generateNativeExportZip(
 
   // 11 Crypto / Data Flow Reconstruction
   for (const part of flowMdFiles) {
-    addEntry(part.fileName, 'Rekonstruksi alur data/kripto: famili, fungsi, impor, konstanta, offset, peran hipotesis.', part.content);
+    addEntry(part.fileName, 'Rekonstruksi alur data/kripto: famili, fungsi, helper, impor native, JNI/JCE, konstanta, offset, peran hipotesis.', part.content);
   }
-  addEntry('11_crypto_flow.json', 'Struktur JSON alur data/kripto (families, functions, imports, constants, offsetAccesses, inferredRoles).', JSON.stringify(flow, null, 2));
+  addEntry('11_crypto_flow.json', 'Struktur JSON alur data/kripto (families, functions, helpers, imports, cryptoJniCalls, constants, offsetAccesses+context, inferredRoles).', JSON.stringify(flow, null, 2));
 
   // 12 Draft Format Specification
   for (const part of specMdFiles) {
@@ -1022,6 +1035,7 @@ export async function generateNativeExportZip(
     dataMdNames,
     flowMdNames,
     specMdNames,
+    flow.summary,
   );
   zip.file('00_START_HERE.md', startHereMd);
 
@@ -1052,6 +1066,11 @@ export async function generateNativeExportZip(
       flowRelevantFunctions: flow.summary.relevantFunctions,
       flowDisassembledRelevant: flow.summary.disassembledRelevant,
       flowConstants: flow.summary.constantsCount,
+      cryptoJniCalls: flow.summary.cryptoJniCalls,
+      cryptoImportCalls: flow.summary.cryptoImportCalls,
+      flowHelperFunctions: flow.summary.helperFunctions,
+      flowOffsetAccesses: flow.summary.offsetAccessCount,
+      flowTruncatedFunctions: flow.summary.truncatedFunctions,
       warnings: analysis.warnings.length,
     },
     quickFacts: {

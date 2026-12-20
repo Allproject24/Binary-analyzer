@@ -1,5 +1,5 @@
 import type { DisasmFunctionResult, StringXrefGroupEntry, UnifiedSymbol } from '../../core/types/elf';
-import { extractNativeConstants64 } from '../disasm/nativeConstants';
+import { extractNativeConstants, makeLiteralReader } from '../disasm/nativeConstants';
 import { formatHex } from '../../core/ui/format';
 import { relocTypeName } from '../parsers/dynamicInfo';
 import {
@@ -189,7 +189,16 @@ export interface MappedAnalysisJson {
     refStrings: Array<{ addr: string; text: string }>;
     callees: string[];
     callers: string[];
-    constants?: Array<{ value: string; hex: string; pc: string; reg: string }>;
+    constants?: Array<{
+      value: string;
+      hex: string;
+      pc: string;
+      reg: string;
+      kind?: string;
+      note?: string;
+      occurrences?: number;
+      func: string;
+    }>;
   }>;
   relocations: {
     total: number;
@@ -219,7 +228,7 @@ export interface MappedAnalysisJson {
 }
 
 export const CRYPTO_STRING_RE =
-  /AES|ChaCha|Salsa|Blowfish|Twofish|RC4|HKDF|PBKDF2|argon2|scrypt|bcrypt|SHA[-_]?(?:1|256|384|512|3)|keccak|blake[23]|HMAC|poly1305|MD5|ed25519|x25519|curve25519|RSA|ECDSA|ECDH|secp256/i;
+  /AES|ChaCha|Salsa|Blowfish|Twofish|RC4|HKDF|PBKDF2|argon2|scrypt|bcrypt|SHA[-_]?(?:1|256|384|512|3)|keccak|blake[23]|HMAC|poly1305|MD5|ed25519|x25519|curve25519|RSA|ECDSA|ECDH|secp256|javax\/crypto|java\/security|SecretKeySpec|GCMParameterSpec|IvParameterSpec|MessageDigest|SecureRandom|updateAAD|\bCipher\b/i;
 
 export function buildMappedAnalysis(
   summary: NativeAnalysisSummary,
@@ -417,22 +426,27 @@ export function buildMappedAnalysis(
     );
   }
 
+  const literalReader = makeLiteralReader(rawBytes, summary.programHeaders);
   const functions = rankedFuncs.slice(0, MAX_FUNCTIONS).map((item) => ({
     addr: formatHex(item.sym.address),
     name: item.sym.fullName,
     size: item.sym.size,
-    insnCount: item.sym.insnCount,
+    insnCount: disasmByAddr?.get(item.sym.address)?.insnCount ?? item.sym.insnCount,
     refStrings: item.refStrings,
     callees: item.calleeAddrs.map((a) => symByAddr.get(a)?.fullName ?? formatHex(a)),
     callers: item.callerAddrs.map((a) => symByAddr.get(a)?.fullName ?? formatHex(a)),
     constants: (() => {
       const dis = disasmByAddr?.get(item.sym.address);
       if (!dis || dis.instructions.length === 0) return [];
-      return extractNativeConstants64(dis.instructions).map((c) => ({
+      return extractNativeConstants(dis.instructions, { readWord: literalReader, maxItems: 60 }).map((c) => ({
         value: c.value,
         hex: c.hex,
         pc: formatHex(c.pc),
         reg: c.reg,
+        kind: c.kind,
+        note: c.note,
+        occurrences: c.occurrences,
+        func: item.sym.fullName,
       }));
     })(),
   }));
