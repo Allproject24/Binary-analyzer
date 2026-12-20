@@ -89,7 +89,7 @@ export async function analyzeGoFile(
   const goSignatures = sigResult.signatures;
   const cgoJni = detectGoCgoJni(elf);
   const staticData = extractGoStaticData(elf, merged.symbols, buildInfo.mainPath, buildInfo.modules);
-  const itabExtras = extractGoItabAndNonStructTypes(elf, goTypes);
+  const itabExtras = extractGoItabAndNonStructTypes(elf, goTypes, merged.symbols);
 
   const xrefIdx = buildGoXrefAndCallGraph(
     elf,

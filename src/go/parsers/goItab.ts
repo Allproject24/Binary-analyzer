@@ -1,7 +1,9 @@
 import type { ParsedElfFile } from '../../core/elf';
+import type { UnifiedSymbol } from '../../core/types/elf';
 import type {
   GoItabAndExtrasResult,
   GoItabEntry,
+  GoItabSourceStats,
   GoNonStructType,
   GoTypesParseResult,
 } from '../types';
@@ -43,22 +45,96 @@ const KIND_NAMES: Record<number, string> = {
 
 const MAX_ITABS = 2000;
 const MAX_NON_STRUCT_TYPES = 1500;
+const MAX_STRUCTURAL_SCAN_BYTES = 8 * 1024 * 1024;
+
+function isExecAddr(elf: ParsedElfFile, addr: number): boolean {
+  if (addr <= 0 || addr % 4 !== 0) return false;
+  for (const ph of elf.programHeaders) {
+    // PT_LOAD = 1, PF_X = 1
+    if (ph.type === 1 && (ph.flags & 0x1) !== 0) {
+      if (addr >= ph.vaddr && addr < ph.vaddr + ph.filesz) return true;
+    }
+  }
+  return false;
+}
+
+function validateAndDecodeItab(
+  elf: ParsedElfFile,
+  mem: GoMemory,
+  typesBase: number,
+  etypes: number,
+  itabPtr: number,
+  source: GoItabEntry['source'],
+  requireExecFun = false,
+): GoItabEntry | null {
+  if (itabPtr <= 0 || !mem.isIn(itabPtr, PF_R)) return null;
+  const interPtr = mem.ptr(itabPtr);
+  const typPtr = mem.ptr(itabPtr + 8);
+  const hash = mem.u32(itabPtr + 16);
+  const fun0 = mem.ptr(itabPtr + 24);
+  if (
+    interPtr === null ||
+    typPtr === null ||
+    interPtr < typesBase ||
+    interPtr >= etypes ||
+    typPtr < typesBase ||
+    typPtr >= etypes
+  ) {
+    return null;
+  }
+
+  const interInsp = inspectType(mem, typesBase, interPtr, false);
+  const typInsp = inspectType(mem, typesBase, typPtr, false);
+  if (interInsp.failure || typInsp.failure || interInsp.kind !== KIND_INTERFACE) {
+    return null;
+  }
+
+  if (requireExecFun) {
+    if (fun0 === null || !isExecAddr(elf, fun0)) return null;
+  }
+
+  // Count interface methods from interfacetype.methods slice header (offset +56 + 8)
+  const mLen = mem.rawU64(interPtr + 56 + 8);
+  const methodCount = mLen !== null && mLen >= 0 && mLen <= 256 ? mLen : fun0 && isExecAddr(elf, fun0) ? 1 : 0;
+
+  return {
+    addr: itabPtr,
+    interfaceName: interInsp.name || `iface_${(interPtr - typesBase).toString(16)}`,
+    concreteType: typInsp.name || `type_${(typPtr - typesBase).toString(16)}`,
+    hash: hash !== null ? `0x${hash.toString(16).padStart(8, '0')}` : '0x00000000',
+    methodCount,
+    source,
+  };
+}
 
 /**
- * Best-effort read-only recovery of Go itablinks (interface -> concrete type)
- * and non-struct named/func types without modifying goTypes.ts.
+ * Generic 3-source Go itab recovery:
+ *  1. Primary (Go 1.20+): `runtime.itabTable` symbol -> *itabTableType { size, entries[] }
+ *  2. Fallback A: `itablinks` slice inside `moduledata`
+ *  3. Fallback B: bounded structural scan of readable data sections (.data.rel.ro / .rodata)
+ * Also extracts non-struct named/alias/func types from typelinks when available.
  */
 export function extractGoItabAndNonStructTypes(
   elf: ParsedElfFile,
   goTypes: GoTypesParseResult,
+  symbols?: UnifiedSymbol[],
 ): GoItabAndExtrasResult {
   const diag = goTypes.diagnostics;
-  if (!diag || !diag.moduledataVaddr || !diag.typesVaddr || !diag.etypesVaddr) {
+  if (!diag || !diag.typesVaddr || !diag.etypesVaddr) {
+    const stats: GoItabSourceStats = {
+      itabTableFound: 0,
+      itabTableReason: 'base types belum ditemukan',
+      itablinksFound: 0,
+      itablinksReason: 'moduledata tidak tersedia',
+      structuralScanFound: 0,
+      structuralScanReason: 'base types belum ditemukan',
+    };
     return {
       itabs: [],
       nonStructTypes: [],
       itabAvailable: false,
-      warning: 'itab tidak tersedia: metadata moduledata/types belum ditemukan.',
+      sourceStats: stats,
+      warning: 'itab tidak tersedia: metadata types/moduledata belum ditemukan.',
     };
   }
 
@@ -66,101 +142,138 @@ export function extractGoItabAndNonStructTypes(
   const mem = new GoMemory(elf, reloc.map);
   const typesBase = diag.typesVaddr;
   const etypes = diag.etypesVaddr;
-  const modVa = diag.moduledataVaddr;
 
   const itabs: GoItabEntry[] = [];
   const seenItab = new Set<number>();
 
-  // Scan moduledata window for a plausible itablinks []*itab slice:
-  // Each *itab points to { inter *interfacetype, typ *_type, hash uint32, _ [4]byte, fun [1]uintptr }
-  const maxModScan = 80;
-  for (let slot = 16; slot < maxModScan; slot++) {
-    const sliceVa = modVa + slot * 8;
-    const ptr = mem.ptr(sliceVa);
-    const len = mem.rawU64(sliceVa + 8);
-    const cap = mem.rawU64(sliceVa + 16);
-    if (
-      ptr === null ||
-      len === null ||
-      cap === null ||
-      ptr <= 0 ||
-      len < 4 ||
-      len > 20000 ||
-      cap < len ||
-      cap > 40000 ||
-      !mem.isIn(ptr, PF_R)
-    ) {
-      continue;
-    }
-
-    // Probe first few entries to ensure strict itab validity
-    const probeCount = Math.min(len, 6);
-    let validProbes = 0;
-    for (let i = 0; i < probeCount; i++) {
-      const itabPtr = mem.ptr(ptr + i * 8);
-      if (itabPtr === null || itabPtr <= 0 || !mem.isIn(itabPtr, PF_R)) break;
-      const interPtr = mem.ptr(itabPtr);
-      const typPtr = mem.ptr(itabPtr + 8);
-      if (
-        interPtr === null ||
-        typPtr === null ||
-        interPtr < typesBase ||
-        interPtr >= etypes ||
-        typPtr < typesBase ||
-        typPtr >= etypes
-      ) {
-        break;
-      }
-      const interInsp = inspectType(mem, typesBase, interPtr, false);
-      const typInsp = inspectType(mem, typesBase, typPtr, false);
-      if (!interInsp.failure && !typInsp.failure && interInsp.kind === KIND_INTERFACE) {
-        validProbes++;
+  // --- Source 1: runtime.itabTable (Go 1.20+) ---
+  let itabTableFound = 0;
+  let itabTableReason = 'runtime.itabTable tidak ditemukan di tabel simbol';
+  const itabTableSym = (symbols ?? []).find((s) => s.fullName === 'runtime.itabTable');
+  if (itabTableSym && itabTableSym.address > 0 && mem.isIn(itabTableSym.address, PF_R)) {
+    const tblPtr = mem.ptr(itabTableSym.address);
+    if (tblPtr && tblPtr > 0 && mem.isIn(tblPtr, PF_R)) {
+      const tblSize = mem.rawU64(tblPtr);
+      if (tblSize !== null && tblSize > 0 && tblSize <= 65536) {
+        const cap = Math.min(tblSize, MAX_ITABS);
+        for (let i = 0; i < cap; i++) {
+          const entryPtr = mem.ptr(tblPtr + 8 + i * 8);
+          if (!entryPtr || entryPtr <= 0 || seenItab.has(entryPtr)) continue;
+          const decoded = validateAndDecodeItab(elf, mem, typesBase, etypes, entryPtr, 'runtime.itabTable', false);
+          if (decoded) {
+            seenItab.add(entryPtr);
+            itabs.push(decoded);
+            itabTableFound++;
+          }
+        }
+        itabTableReason =
+          itabTableFound > 0
+            ? `${itabTableFound} entri dari runtime.itabTable (size=${tblSize})`
+            : 'runtime.itabTable ditemukan tetapi belum terisi (null/kosong di berkas statis)';
       } else {
-        break;
+        itabTableReason = 'runtime.itabTable size null/tidak valid di berkas statis';
       }
-    }
-
-    if (validProbes >= Math.min(3, probeCount)) {
-      const take = Math.min(len, MAX_ITABS);
-      for (let i = 0; i < take; i++) {
-        const itabPtr = mem.ptr(ptr + i * 8);
-        if (itabPtr === null || itabPtr <= 0 || seenItab.has(itabPtr) || !mem.isIn(itabPtr, PF_R)) {
-          continue;
-        }
-        const interPtr = mem.ptr(itabPtr);
-        const typPtr = mem.ptr(itabPtr + 8);
-        const hash = mem.u32(itabPtr + 16);
-        if (
-          interPtr === null ||
-          typPtr === null ||
-          interPtr < typesBase ||
-          interPtr >= etypes ||
-          typPtr < typesBase ||
-          typPtr >= etypes
-        ) {
-          continue;
-        }
-        const interInsp = inspectType(mem, typesBase, interPtr, false);
-        const typInsp = inspectType(mem, typesBase, typPtr, false);
-        if (interInsp.failure || typInsp.failure || interInsp.kind !== KIND_INTERFACE) continue;
-        // Count methods on interfacetype (slice len at offset 48+16 for common Go 1.18+ layout)
-        const mLen = mem.rawU64(interPtr + 56 + 8);
-        const methodCount = mLen !== null && mLen >= 0 && mLen <= 256 ? mLen : 0;
-
-        seenItab.add(itabPtr);
-        itabs.push({
-          addr: itabPtr,
-          interfaceName: interInsp.name || `iface_${(interPtr - typesBase).toString(16)}`,
-          concreteType: typInsp.name || `type_${(typPtr - typesBase).toString(16)}`,
-          hash: hash !== null ? `0x${hash.toString(16).padStart(8, '0')}` : '0x00000000',
-          methodCount,
-        });
-      }
-      break;
+    } else {
+      itabTableReason = 'pointer runtime.itabTable null/belum diinisialisasi di berkas statis';
     }
   }
 
-  // Extract non-struct named/alias/func types from typelinks if available
+  // --- Source 2: moduledata.itablinks (Fallback A) ---
+  let itablinksFound = 0;
+  let itablinksReason = diag.moduledataVaddr
+    ? 'slice itablinks tidak valid atau tidak ditemukan di moduledata'
+    : 'moduledata tidak tersedia';
+  if (diag.moduledataVaddr > 0) {
+    const modVa = diag.moduledataVaddr;
+    const maxModScan = 80;
+    for (let slot = 16; slot < maxModScan; slot++) {
+      const sliceVa = modVa + slot * 8;
+      const ptr = mem.ptr(sliceVa);
+      const len = mem.rawU64(sliceVa + 8);
+      const cap = mem.rawU64(sliceVa + 16);
+      if (
+        ptr === null ||
+        len === null ||
+        cap === null ||
+        ptr <= 0 ||
+        len < 4 ||
+        len > 20000 ||
+        cap < len ||
+        cap > 40000 ||
+        !mem.isIn(ptr, PF_R)
+      ) {
+        continue;
+      }
+
+      const probeCount = Math.min(len, 6);
+      let validProbes = 0;
+      for (let i = 0; i < probeCount; i++) {
+        const itabPtr = mem.ptr(ptr + i * 8);
+        if (!itabPtr) break;
+        if (validateAndDecodeItab(elf, mem, typesBase, etypes, itabPtr, 'moduledata.itablinks', false)) {
+          validProbes++;
+        } else {
+          break;
+        }
+      }
+
+      if (validProbes >= Math.min(3, probeCount)) {
+        const take = Math.min(len, MAX_ITABS - itabs.length);
+        for (let i = 0; i < take; i++) {
+          const itabPtr = mem.ptr(ptr + i * 8);
+          if (!itabPtr || seenItab.has(itabPtr)) continue;
+          const decoded = validateAndDecodeItab(elf, mem, typesBase, etypes, itabPtr, 'moduledata.itablinks', false);
+          if (decoded) {
+            seenItab.add(itabPtr);
+            itabs.push(decoded);
+            itablinksFound++;
+          }
+        }
+        if (itablinksFound > 0) {
+          itablinksReason = `${itablinksFound} entri dari slice itablinks`;
+        }
+        break;
+      }
+    }
+  }
+
+  // --- Source 3: bounded structural scan of .data.rel.ro / .rodata (Fallback B) ---
+  let structuralScanFound = 0;
+  let structuralScanReason = 'pemindaian struktural 0 kandidat';
+  if (itabs.length < 16) {
+    const scanSecs = elf.sections.filter(
+      (s) => (s.name === '.data.rel.ro' || s.name === '.rodata') && s.size >= 32 && s.addr > 0,
+    );
+    let scannedBytes = 0;
+    for (const sec of scanSecs) {
+      if (itabs.length >= MAX_ITABS || scannedBytes >= MAX_STRUCTURAL_SCAN_BYTES) break;
+      const limit = Math.min(sec.size - 32, MAX_STRUCTURAL_SCAN_BYTES - scannedBytes);
+      for (let off = 0; off <= limit; off += 8) {
+        if (itabs.length >= MAX_ITABS) break;
+        const candVa = sec.addr + off;
+        if (seenItab.has(candVa)) continue;
+        // Quick pre-filter: inter and typ must fall within [typesBase, etypes)
+        const interPtr = mem.ptr(candVa);
+        if (interPtr === null || interPtr < typesBase || interPtr >= etypes) continue;
+        const typPtr = mem.ptr(candVa + 8);
+        if (typPtr === null || typPtr < typesBase || typPtr >= etypes) continue;
+        const decoded = validateAndDecodeItab(elf, mem, typesBase, etypes, candVa, 'structural-scan', true);
+        if (decoded) {
+          seenItab.add(candVa);
+          itabs.push(decoded);
+          structuralScanFound++;
+        }
+      }
+      scannedBytes += limit;
+    }
+    if (structuralScanFound > 0) {
+      structuralScanReason = `${structuralScanFound} kandidat lolos validasi struktural`;
+    }
+  } else {
+    structuralScanReason = 'dilewati (itab sudah ditemukan dari sumber primer)';
+  }
+
+  // --- Extract non-struct named/alias/func types from typelinks ---
   const nonStructTypes: GoNonStructType[] = [];
   const tlVa = diag.typelinksVaddr;
   const tlCount = diag.typelinkEntries;
@@ -205,13 +318,23 @@ export function extractGoItabAndNonStructTypes(
     }
   }
 
+  const sourceStats: GoItabSourceStats = {
+    itabTableFound,
+    itabTableReason,
+    itablinksFound,
+    itablinksReason,
+    structuralScanFound,
+    structuralScanReason,
+  };
+
   const itabAvailable = itabs.length > 0;
   return {
     itabs,
     nonStructTypes,
     itabAvailable,
+    sourceStats,
     warning: itabAvailable
       ? undefined
-      : 'itab tidak tersedia atau tidak ditemukan slice itablinks yang valid di moduledata.',
+      : `itab tidak tersedia (${itabTableReason}; ${itablinksReason}; ${structuralScanReason}).`,
   };
 }

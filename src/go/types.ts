@@ -254,6 +254,7 @@ export interface GoItabEntry {
   concreteType: string;
   hash: string;
   methodCount: number;
+  source?: 'runtime.itabTable' | 'moduledata.itablinks' | 'structural-scan';
 }
 
 export interface GoNonStructType {
@@ -266,10 +267,20 @@ export interface GoNonStructType {
   detail: string;
 }
 
+export interface GoItabSourceStats {
+  itabTableFound: number;
+  itabTableReason: string;
+  itablinksFound: number;
+  itablinksReason: string;
+  structuralScanFound: number;
+  structuralScanReason: string;
+}
+
 export interface GoItabAndExtrasResult {
   itabs: GoItabEntry[];
   nonStructTypes: GoNonStructType[];
   itabAvailable: boolean;
+  sourceStats?: GoItabSourceStats;
   warning?: string;
 }
 

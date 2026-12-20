@@ -485,17 +485,30 @@ function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name
 }
 
 function buildItabMarkdown(summary: GoAnalysisSummary): string {
+  const st = summary.itabExtras.sourceStats;
+  const uniquePairs = new Set(
+    summary.itabExtras.itabs.map((it) => `${it.interfaceName}->${it.concreteType}`),
+  ).size;
   const lines: string[] = [
     `# Go Interface Table (itab) — ${summary.fileName}`,
     '',
     `- **Status**: ${summary.itabExtras.itabAvailable ? 'Tersedia' : 'Tidak tersedia'}`,
-    `- **Total itab**: ${summary.itabExtras.itabs.length}`,
+    `- **Total itab**: ${summary.itabExtras.itabs.length} (${uniquePairs} pasangan unik)`,
+    ...(st
+      ? [
+          '',
+          '## Ringkasan Sumber Pencarian',
+          `- **runtime.itabTable**: ${st.itabTableFound} (${st.itabTableReason})`,
+          `- **moduledata.itablinks**: ${st.itablinksFound} (${st.itablinksReason})`,
+          `- **structural-scan**: ${st.structuralScanFound} (${st.structuralScanReason})`,
+        ]
+      : []),
     '',
-    '| Alamat | Interface | Tipe Konkret | Hash | Method |',
+    '| Alamat | Interface | Tipe Konkret | Method | Sumber |',
     '| --- | --- | --- | --- | --- |',
     ...summary.itabExtras.itabs.map(
       (it) =>
-        `| \`${formatHex(it.addr)}\` | \`${it.interfaceName}\` | \`${it.concreteType}\` | \`${it.hash}\` | ${it.methodCount} |`,
+        `| \`${formatHex(it.addr)}\` | \`${it.interfaceName}\` | \`${it.concreteType}\` | ${it.methodCount} | ${it.source || '-'} |`,
     ),
     '',
   ];
@@ -558,6 +571,10 @@ export async function generateGoExportZip(
   const sigsWithParams = summary.goSignatures.filter((s) => s.params !== null && s.params.length > 0).length;
   const sigsWithReturns = summary.goSignatures.filter((s) => s.returns !== null && s.returns.length > 0).length;
   const sigsUnavailable = summary.goSignatures.filter((s) => s.params === null && s.returns === null).length;
+  const sigsUnknownParams = summary.goSignatures.reduce(
+    (acc, s) => acc + (s.params ? s.params.filter((p) => p.typ === 'unknown' || p.typ.startsWith('unknown(')).length : 0),
+    0,
+  );
   const optionalNotes = summary.optionalNotes ?? [];
   const allWarnings = [...summary.warnings, ...extraWarnings, ...optionalNotes];
 
@@ -589,6 +606,8 @@ export async function generateGoExportZip(
     warnings: allWarnings,
     optionalNotes,
     ...(tierStats ? { disasmTiers: tierStats } : {}),
+    signaturesUnknownParams: sigsUnknownParams,
+    ...(summary.itabExtras.sourceStats ? { itabSourceStats: summary.itabExtras.sourceStats } : {}),
     disassembledFunctions: disasms.length,
     constantsCount: constantsBuilt.count,
     tier1ConstantsCount: constantsBuilt.tier1Count,
@@ -608,12 +627,8 @@ export async function generateGoExportZip(
     'callgraph.json': 'Graf pemanggilan fungsi (nodes dan edges).',
     'packages.json': 'Daftar paket dan file sumber beserta jumlah fungsi.',
     'types.json': 'Definisi struct dan field Go hasil ekstraksi.',
-    ...(summary.itabExtras.itabAvailable
-      ? {
-          '06_itab.json': 'Peta implementasi interface -> tipe konkret dari itablinks.',
-          '06_itab.md': 'Ringkasan tabel itab (interface -> concrete type).',
-        }
-      : {}),
+    '06_itab.json': 'Peta implementasi interface -> tipe konkret (runtime.itabTable / itablinks / structural-scan) beserta alasan per sumber.',
+    '06_itab.md': 'Ringkasan tabel itab (interface -> concrete type) dan hasil pencarian tiap sumber.',
     ...(nonStructFiles.length > 0
       ? { '06_types_*.md': `${nonStructFiles.length} file tipe non-struct Go (alias/func/named) per paket.` }
       : {}),
@@ -647,6 +662,7 @@ export async function generateGoExportZip(
       signaturesWithParams: sigsWithParams,
       signaturesWithReturns: sigsWithReturns,
       signaturesUnavailable: sigsUnavailable,
+      signaturesUnknownParams: sigsUnknownParams,
       constantsCount: constantsBuilt.count,
       tier1ConstantsCount: constantsBuilt.tier1Count,
       stringsXref: stringsXrefFull.length,
@@ -678,7 +694,7 @@ export async function generateGoExportZip(
       callGraph: 'callgraph.json',
       packages: 'packages.json',
       types: 'types.json',
-      itab: summary.itabExtras.itabAvailable ? '06_itab.md' : null,
+      itab: '06_itab.md',
       signatures: 'signatures.json',
       constants: 'constants.json',
       staticData: '09_data_sections.md',
@@ -747,10 +763,31 @@ export async function generateGoExportZip(
   for (const chunk of staticMdChunks) {
     zip.file(chunk.name, chunk.content);
   }
-  if (summary.itabExtras.itabAvailable) {
-    zip.file('06_itab.json', JSON.stringify(summary.itabExtras.itabs, null, 2));
-    zip.file('06_itab.md', buildItabMarkdown(summary));
-  }
+  const uniqueItabPairs = new Set(
+    summary.itabExtras.itabs.map((it) => `${it.interfaceName}->${it.concreteType}`),
+  ).size;
+  zip.file(
+    '06_itab.json',
+    JSON.stringify(
+      {
+        available: summary.itabExtras.itabAvailable,
+        total: summary.itabExtras.itabs.length,
+        uniquePairs: uniqueItabPairs,
+        sourceStats: summary.itabExtras.sourceStats ?? null,
+        entries: summary.itabExtras.itabs.map((it) => ({
+          addr: formatHex(it.addr),
+          interface: it.interfaceName,
+          concreteType: it.concreteType,
+          hash: it.hash,
+          functionCount: it.methodCount,
+          source: it.source ?? 'unknown',
+        })),
+      },
+      null,
+      2,
+    ),
+  );
+  zip.file('06_itab.md', buildItabMarkdown(summary));
   for (const nf of nonStructFiles) {
     zip.file(nf.name, nf.content);
   }
