@@ -495,7 +495,7 @@ function inferSigFromDisasm(
     }
   }
 
-  let inferredReturns: Array<{ typ: string; source: string; confidence: string; reason: string }> | null =
+  let inferredReturns: Array<{ typ: string; source?: string; confidence?: string; reason?: string }> | null =
     sig.returns ? sig.returns.map((r) => ({ ...r, source: 'funcType' })) : null;
   if (inferredReturns === null) {
     const retIdx = fn.instructions.findIndex((ins) => ins.mnemonic.toLowerCase() === 'ret');
