@@ -93,6 +93,18 @@ export interface GoStructType {
   fields: GoStructField[];
 }
 
+export interface GoModuledataCandidateDiag {
+  va: number;
+  slotsScanned: number;
+  typesPairs: number;
+  syntheticPairs: number;
+  sliceExamined: number;
+  sliceSizeOk: number;
+  sliceTypeOk: number;
+  accepted: boolean;
+  rejections: string[];
+}
+
 export interface GoTypesDiagnostics {
   pcHeaderFound: boolean;
   pcHeaderVaddr: number;
@@ -104,6 +116,7 @@ export interface GoTypesDiagnostics {
   goVersion: string;
   goVersionSource: string;
   moduledataCandidates: number;
+  moduledataDetails: GoModuledataCandidateDiag[];
   moduledataVaddr: number;
   moduledataLayout: string;
   typesVaddr: number;

@@ -297,6 +297,7 @@ function newDiagnostics(): GoTypesDiagnostics {
     goVersion: '',
     goVersionSource: '',
     moduledataCandidates: 0,
+    moduledataDetails: [],
     moduledataVaddr: 0,
     moduledataLayout: '',
     typesVaddr: 0,
@@ -317,7 +318,13 @@ function summarizeDiagnostics(d: GoTypesDiagnostics): string {
     ? `pcHeader ditemukan di ${hx(d.pcHeaderVaddr)} (magic ${d.pcHeaderMagic}, ${d.pcHeaderFormat})`
     : 'pcHeader tidak ditemukan';
   const reason = d.lastRejection ? d.lastRejection : 'tidak ada alasan penolakan yang tercatat';
-  return `${pc}; relokasi PIE terbaca: ${d.pieRelocCount}; kandidat moduledata diperiksa: ${d.moduledataCandidates}; alasan penolakan terakhir: ${reason}`;
+  const sum = (f: (x: GoTypesDiagnostics['moduledataDetails'][number]) => number): number =>
+    d.moduledataDetails.reduce((acc, x) => acc + f(x), 0);
+  const slices =
+    `slice typelinks diperiksa: ${sum((x) => x.sliceExamined)}, ` +
+    `lolos batas ukuran: ${sum((x) => x.sliceSizeOk)}, ` +
+    `lolos validasi _type: ${sum((x) => x.sliceTypeOk)}`;
+  return `${pc}; relokasi PIE terbaca: ${d.pieRelocCount}; kandidat moduledata diperiksa: ${d.moduledataCandidates}; ${slices}; alasan penolakan terakhir: ${reason}`;
 }
 
 function failure(
@@ -411,7 +418,19 @@ export function parseGoRuntimeTypes(
 
     const mdScan = findModuledata(mem, pcScan.candidates, ver.minor, symCandidates);
     diag.moduledataCandidates = mdScan.candidatesChecked;
+    diag.moduledataDetails = mdScan.details;
     if (mdScan.lastRejection) diag.lastRejection = mdScan.lastRejection;
+    for (const d of mdScan.details) {
+      diag.steps.push(
+        `Kandidat moduledata ${hx(d.va)}: ${d.slotsScanned} slot dipindai, ${d.typesPairs} pasangan types/etypes` +
+          `${d.syntheticPairs > 0 ? ` (+${d.syntheticPairs} cadangan)` : ''}, ` +
+          `${d.sliceExamined} slice header diperiksa, ${d.sliceSizeOk} lolos batas ukuran, ` +
+          `${d.sliceTypeOk} lolos validasi _type${d.accepted ? ' (DITERIMA)' : ' (ditolak)'}.`,
+      );
+      if (!d.accepted) {
+        for (const r of d.rejections) diag.steps.push(`  - ${hx(d.va)}: ${r}`);
+      }
+    }
 
     let typesVa = 0;
     let etypesVa = 0;

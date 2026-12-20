@@ -108,6 +108,7 @@ export function checkTypeDescriptor(
     return `offset typelink ${rel} di luar rentang types/etypes`;
   }
   const va = types + rel;
+  if (va % 8 !== 0) return `alamat _type 0x${va.toString(16)} tidak 8-byte aligned`;
   const size = mem.rawU64(va);
   const ptrdata = mem.rawU64(va + 8);
   const tflag = mem.u8(va + 20);
@@ -354,50 +355,21 @@ export function detectGoVersion(
 
 /* ------------------------------------------------------------------ moduledata */
 
-interface MdLayout {
-  name: string;
-  text: number;
-  etext: number;
-  types: number;
-  etypes: number;
-  typelinks: number;
-}
+/** Jendela pemindaian relatif terhadap awal kandidat moduledata. */
+const SCAN_BEFORE = 64;
+const SCAN_AFTER = 2048;
+const MAX_TYPELINK_LEN = 200_000;
+const SAMPLE_COUNT = 16;
+const MAX_TYPES_PAIRS = 24;
+const MAX_SLICE_CANDIDATES = 64;
+const MIN_TYPES_SPAN = 4096;
 
-/** Offset moduledata (ptrSize 8) per rentang versi Go. */
-const LAYOUT_GO120: MdLayout = {
-  name: 'moduledata go1.20+',
-  text: 176,
-  etext: 184,
-  types: 296,
-  etypes: 304,
-  typelinks: 352,
-};
-const LAYOUT_GO118: MdLayout = {
-  name: 'moduledata go1.18-1.19',
-  text: 176,
-  etext: 184,
-  types: 280,
-  etypes: 288,
-  typelinks: 336,
-};
-const LAYOUT_GO116: MdLayout = {
-  name: 'moduledata go1.16-1.17',
-  text: 176,
-  etext: 184,
-  types: 280,
-  etypes: 288,
-  typelinks: 320,
-};
-
-function orderedLayouts(minor: number): MdLayout[] {
-  const all = [LAYOUT_GO120, LAYOUT_GO118, LAYOUT_GO116];
-  let first: MdLayout;
-  if (minor >= 20) first = LAYOUT_GO120;
-  else if (minor >= 18) first = LAYOUT_GO118;
-  else if (minor >= 16) first = LAYOUT_GO116;
-  else return all;
-  return [first, ...all.filter((l) => l !== first)];
-}
+/** Pasangan (offset types, offset typelinks) yang dikenal, hanya dipakai sebagai label diagnostik. */
+const KNOWN_LAYOUTS: Array<{ types: number; typelinks: number; name: string }> = [
+  { types: 296, typelinks: 352, name: 'go1.20+' },
+  { types: 280, typelinks: 336, name: 'go1.18-1.19' },
+  { types: 280, typelinks: 320, name: 'go1.16-1.17' },
+];
 
 export interface ModuleDataInfo {
   va: number;
@@ -414,169 +386,325 @@ export interface ModuleDataInfo {
   score: number;
 }
 
+/** Rincian pemeriksaan satu kandidat moduledata. */
+export interface ModuleDataCandidateDiag {
+  va: number;
+  slotsScanned: number;
+  typesPairs: number;
+  syntheticPairs: number;
+  sliceExamined: number;
+  sliceSizeOk: number;
+  sliceTypeOk: number;
+  accepted: boolean;
+  rejections: string[];
+}
+
 export interface ModuleDataScan {
   found: ModuleDataInfo | null;
   candidatesChecked: number;
   lastRejection: string;
   rejections: string[];
+  details: ModuleDataCandidateDiag[];
 }
 
-interface CandidateResult {
-  info: ModuleDataInfo | null;
-  reason: string;
+interface ReasonTally {
+  count: number;
+  example: string;
 }
 
-function readTypelinkSlice(
+class ReasonLog {
+  private readonly map = new Map<string, ReasonTally>();
+
+  add(category: string, example = ''): void {
+    const cur = this.map.get(category);
+    if (cur) {
+      cur.count++;
+      if (example) cur.example = example;
+    } else {
+      this.map.set(category, { count: 1, example });
+    }
+  }
+
+  toLines(): string[] {
+    const lines: string[] = [];
+    for (const [cat, t] of this.map) {
+      lines.push(`${t.count}x ${cat}${t.example ? ` (contoh: ${t.example})` : ''}`);
+    }
+    return lines;
+  }
+}
+
+interface SlotValue {
+  off: number;
+  ptr: number | null;
+}
+
+interface TypesPair {
+  offset: number;
+  types: number;
+  etypes: number;
+  synthetic: boolean;
+}
+
+interface SliceCandidate {
+  offset: number;
+  ptr: number;
+  len: number;
+}
+
+interface SampleCheck {
+  valid: number;
+  sampled: number;
+  lastReason: string;
+}
+
+/** Validasi sampel entri typelinks terhadap pasangan [types, etypes). */
+function sampleTypelinks(
   mem: GoMemory,
-  base: number,
-  typelinksOff: number,
+  slice: SliceCandidate,
   types: number,
   etypes: number,
-): { va: number; offsets: number[]; sampled: number; valid: number; reason: string } | string {
-  const tp = mem.ptr(base + typelinksOff);
-  const len = mem.rawU64(base + typelinksOff + 8);
-  const cap = mem.rawU64(base + typelinksOff + 16);
-  if (tp === null || len === null || cap === null) return 'slice typelinks tidak terbaca';
-  if (!mem.isIn(tp, PF_R)) return `typelinks.ptr 0x${tp.toString(16)} tidak berada di segmen readable`;
-  if (len <= 0 || len > 5_000_000) return `typelinks.len ${len} tidak wajar`;
-  if (cap < len) return `typelinks.cap ${cap} lebih kecil dari len ${len}`;
-  const off = mem.offsetOf(tp, len * 4);
-  if (off === null) return 'data typelinks melewati batas segmen';
-
-  const offsets: number[] = new Array(len);
-  for (let i = 0; i < len; i++) offsets[i] = mem.view.getInt32(off + i * 4, mem.le);
-
-  const sampleCount = Math.min(len, 64);
+): SampleCheck {
+  const sampled = Math.min(slice.len, SAMPLE_COUNT);
+  const need = sampled < 8 ? sampled : Math.ceil(sampled * 0.85);
   let valid = 0;
   let lastReason = '';
-  for (let s = 0; s < sampleCount; s++) {
-    const idx = sampleCount === len ? s : Math.floor((s * (len - 1)) / (sampleCount - 1));
-    const reason = checkTypeDescriptor(mem, types, etypes, offsets[idx]);
+  for (let s = 0; s < sampled; s++) {
+    const idx = sampled === slice.len ? s : Math.floor((s * (slice.len - 1)) / (sampled - 1));
+    const rel = mem.i32(slice.ptr + idx * 4);
+    let reason: string | null;
+    if (rel === null) {
+      reason = 'entri typelinks tidak terbaca';
+    } else if (rel <= 0 || types + rel >= etypes) {
+      reason = `entri typelinks ${rel} di luar [types, etypes)`;
+    } else {
+      reason = checkTypeDescriptor(mem, types, etypes, rel);
+    }
     if (reason === null) valid++;
     else lastReason = reason;
+    if (sampled - (s + 1 - valid) < need) break;
   }
-  const need = sampleCount < 8 ? sampleCount : Math.ceil(sampleCount * 0.85);
-  if (valid < need) {
-    return `entri typelinks valid ${valid}/${sampleCount} (minimal ${need}); alasan terakhir: ${lastReason}`;
-  }
-  return { va: tp, offsets, sampled: sampleCount, valid, reason: '' };
+  return { valid, sampled, lastReason };
 }
 
-function validateWithLayout(
+/**
+ * Analisis struktural satu kandidat moduledata tanpa offset tetap:
+ *   - semua pasangan uintptr berurutan (types, etypes) yang valid,
+ *   - semua slice header (ptr, len, cap) 8-byte aligned pada jendela pemindaian,
+ *   - setiap slice divalidasi (batas ukuran, lalu sampel _type) terhadap setiap pasangan.
+ */
+function analyzeCandidate(
   mem: GoMemory,
   base: number,
-  layout: MdLayout,
   pc: PcHeaderInfo | null,
-): CandidateResult {
-  const at = `moduledata 0x${base.toString(16)} (${layout.name})`;
-  const text = mem.ptr(base + layout.text);
-  const etext = mem.ptr(base + layout.etext);
-  if (text === null || etext === null) return { info: null, reason: `${at}: text/etext tidak terbaca` };
-  if (!mem.isIn(text, PF_X)) return { info: null, reason: `${at}: text 0x${text.toString(16)} bukan segmen executable` };
-  if (etext < text || (etext > text && !mem.isIn(etext - 1, PF_X))) {
-    return { info: null, reason: `${at}: etext 0x${etext.toString(16)} tidak valid terhadap text` };
+): { info: ModuleDataInfo | null; diag: ModuleDataCandidateDiag } {
+  const reasons = new ReasonLog();
+  const diag: ModuleDataCandidateDiag = {
+    va: base,
+    slotsScanned: 0,
+    typesPairs: 0,
+    syntheticPairs: 0,
+    sliceExamined: 0,
+    sliceSizeOk: 0,
+    sliceTypeOk: 0,
+    accepted: false,
+    rejections: [],
+  };
+
+  const slots: SlotValue[] = [];
+  for (let off = -SCAN_BEFORE; off <= SCAN_AFTER; off += 8) {
+    const va = base + off;
+    if (va < 0) continue;
+    slots.push({ off, ptr: mem.ptr(va) });
+  }
+  diag.slotsScanned = slots.length;
+
+  // Tahap 1: pasangan types/etypes
+  const pairs: TypesPair[] = [];
+  for (let i = 0; i + 1 < slots.length && pairs.length < MAX_TYPES_PAIRS; i++) {
+    const a = slots[i].ptr;
+    const b = slots[i + 1].ptr;
+    if (a === null || b === null || slots[i + 1].off !== slots[i].off + 8) continue;
+    if (!(a < b) || !mem.isIn(a, PF_R)) continue;
+    if (a % 8 !== 0) {
+      reasons.add('types tidak 8-byte aligned', `0x${a.toString(16)}`);
+      continue;
+    }
+    if (!mem.isIn(b - 1, PF_R)) {
+      reasons.add('etypes-1 di luar segmen readable', `0x${b.toString(16)}`);
+      continue;
+    }
+    const span = b - a;
+    if (span < MIN_TYPES_SPAN || span > mem.bytes.length) {
+      reasons.add('selisih etypes-types tidak wajar', `${span} byte`);
+      continue;
+    }
+    pairs.push({ offset: slots[i].off, types: a, etypes: b, synthetic: false });
+  }
+  diag.typesPairs = pairs.length;
+
+  // Tahap 2: slice header (ptr, len, cap)
+  const slices: SliceCandidate[] = [];
+  for (let i = 0; i < slots.length && slices.length < MAX_SLICE_CANDIDATES; i++) {
+    const ptr = slots[i].ptr;
+    const lenVa = base + slots[i].off + 8;
+    const len = mem.rawU64(lenVa);
+    const cap = mem.rawU64(lenVa + 8);
+    if (ptr === null || len === null || cap === null) continue;
+    diag.sliceExamined++;
+    const seg = mem.segmentAt(ptr);
+    if (!seg || (seg.flags & PF_R) === 0) {
+      reasons.add('slice.ptr di luar segmen readable');
+      continue;
+    }
+    if (ptr % 4 !== 0) {
+      reasons.add('slice.ptr tidak 4-byte aligned');
+      continue;
+    }
+    if (len <= 0) {
+      reasons.add('slice.len bukan bilangan positif');
+      continue;
+    }
+    if (len > MAX_TYPELINK_LEN || len * 4 > seg.filesz || len * 4 > mem.bytes.length) {
+      reasons.add('slice.len melebihi batas ukuran', `${len}`);
+      continue;
+    }
+    if (cap < len) {
+      reasons.add('slice.cap lebih kecil dari len', `cap=${cap}, len=${len}`);
+      continue;
+    }
+    if (ptr + cap * 4 > seg.vaddr + seg.filesz) {
+      reasons.add('slice.cap melewati batas segmen', `cap=${cap}`);
+      continue;
+    }
+    diag.sliceSizeOk++;
+    slices.push({ offset: slots[i].off, ptr, len });
   }
 
-  const types = mem.ptr(base + layout.types);
-  const etypes = mem.ptr(base + layout.etypes);
-  if (types === null || etypes === null) return { info: null, reason: `${at}: types/etypes tidak terbaca` };
-  if (!(types < etypes) || etypes - types > 0x40000000) {
-    return { info: null, reason: `${at}: types/etypes tidak valid (0x${types.toString(16)}..0x${etypes.toString(16)})` };
-  }
-  if (!mem.isIn(types, PF_R) || !mem.isIn(etypes - 1, PF_R)) {
-    return { info: null, reason: `${at}: types/etypes di luar segmen PF_R` };
+  // Tahap 3: validasi _type pada sampel
+  const tryPairs = (list: TypesPair[]): { pair: TypesPair; slice: SliceCandidate; check: SampleCheck } | null => {
+    let best: { pair: TypesPair; slice: SliceCandidate; check: SampleCheck } | null = null;
+    const okSlices = new Set<number>();
+    for (const pair of list) {
+      for (const slice of slices) {
+        const check = sampleTypelinks(mem, slice, pair.types, pair.etypes);
+        const need = check.sampled < 8 ? check.sampled : Math.ceil(check.sampled * 0.85);
+        if (check.valid < need) {
+          reasons.add(
+            'sampel typelinks tidak valid terhadap pasangan types/etypes',
+            check.lastReason,
+          );
+          continue;
+        }
+        okSlices.add(slice.offset);
+        const ratio = check.valid / check.sampled;
+        const bestRatio = best ? best.check.valid / best.check.sampled : -1;
+        if (!best || ratio > bestRatio || (ratio === bestRatio && slice.len > best.slice.len)) {
+          best = { pair, slice, check };
+        }
+      }
+    }
+    diag.sliceTypeOk += okSlices.size;
+    return best;
+  };
+
+  let chosen = slices.length > 0 ? tryPairs(pairs) : null;
+
+  if (!chosen && slices.length > 0) {
+    // Cadangan: types dari slot tunggal, etypes = akhir segmen yang memuatnya.
+    const synthetic: TypesPair[] = [];
+    const seenTypes = new Set<number>();
+    for (const sl of slots) {
+      if (synthetic.length >= MAX_TYPES_PAIRS) break;
+      const a = sl.ptr;
+      if (a === null || a % 8 !== 0 || seenTypes.has(a)) continue;
+      const seg = mem.segmentAt(a);
+      if (!seg || (seg.flags & PF_R) === 0) continue;
+      const end = seg.vaddr + seg.filesz;
+      if (end - a < MIN_TYPES_SPAN) continue;
+      seenTypes.add(a);
+      synthetic.push({ offset: sl.off, types: a, etypes: end, synthetic: true });
+    }
+    diag.syntheticPairs = synthetic.length;
+    chosen = tryPairs(synthetic);
   }
 
-  const tl = readTypelinkSlice(mem, base, layout.typelinks, types, etypes);
-  if (typeof tl === 'string') return { info: null, reason: `${at}: ${tl}` };
+  if (pairs.length === 0 && diag.syntheticPairs === 0) {
+    reasons.add('tidak ada pasangan types/etypes yang valid pada jendela pemindaian');
+  }
+  if (slices.length === 0) {
+    reasons.add('tidak ada slice header yang lolos batas ukuran');
+  }
 
-  let score = 4;
+  if (!chosen) {
+    diag.rejections = reasons.toLines();
+    return { info: null, diag };
+  }
+
+  const { pair, slice, check } = chosen;
+  const fileOff = mem.offsetOf(slice.ptr, slice.len * 4);
+  if (fileOff === null) {
+    reasons.add('data typelinks melewati batas segmen');
+    diag.rejections = reasons.toLines();
+    return { info: null, diag };
+  }
+  const offsets: number[] = new Array(slice.len);
+  for (let i = 0; i < slice.len; i++) offsets[i] = mem.view.getInt32(fileOff + i * 4, mem.le);
+
+  // Skor tambahan (tidak wajib): text/etext executable dan kecocokan slice pclntab.
+  let score = 3;
+  let text = 0;
+  let etext = 0;
+  for (let i = 0; i + 1 < slots.length; i++) {
+    const x = slots[i].ptr;
+    const y = slots[i + 1].ptr;
+    if (slots[i].off >= pair.offset) break;
+    if (x !== null && y !== null && x <= y && mem.isIn(x, PF_X) && (y === x || mem.isIn(y - 1, PF_X))) {
+      text = x;
+      etext = y;
+      score++;
+      break;
+    }
+  }
   if (pc) {
-    const checks: Array<[number, number]> = [
+    const expected: Array<[number, number]> = [
       [8, pc.funcnameOffset],
       [32, pc.cuOffset],
       [56, pc.filetabOffset],
       [80, pc.pctabOffset],
       [104, pc.pclnOffset],
     ];
-    for (const [off, rel] of checks) {
+    for (const [off, rel] of expected) {
       if (mem.ptr(base + off) === pc.va + rel) score++;
     }
-    if (pc.hasTextStart && pc.textStart === text) score++;
+    if (pc.hasTextStart && text > 0 && pc.textStart === text) score++;
   }
-  if (tl.valid === tl.sampled) score++;
+  if (check.valid === check.sampled) score++;
 
+  const known = KNOWN_LAYOUTS.find((l) => l.types === pair.offset && l.typelinks === slice.offset);
+  const layout = known
+    ? `moduledata ${known.name}`
+    : `struktural (types@+${pair.offset}, typelinks@+${slice.offset}${pair.synthetic ? ', etypes=akhir segmen' : ''})`;
+
+  diag.accepted = true;
+  diag.rejections = reasons.toLines();
   return {
     info: {
       va: base,
-      layout: layout.name,
+      layout,
       pcHeaderVa: pc ? pc.va : 0,
       text,
       etext,
-      types,
-      etypes,
-      typelinksVa: tl.va,
-      typelinkOffsets: tl.offsets,
-      typelinkSampled: tl.sampled,
-      typelinkValid: tl.valid,
+      types: pair.types,
+      etypes: pair.etypes,
+      typelinksVa: slice.ptr,
+      typelinkOffsets: offsets,
+      typelinkSampled: check.sampled,
+      typelinkValid: check.valid,
       score,
     },
-    reason: '',
+    diag,
   };
-}
-
-/** Layout generik: cari pasangan text/etext, types/etypes dan slice typelinks lewat pemindaian struktur. */
-function validateGeneric(mem: GoMemory, base: number, pc: PcHeaderInfo | null): CandidateResult {
-  const at = `moduledata 0x${base.toString(16)} (pemindaian struktur)`;
-  let lastReason = 'tidak ada pasangan types/etypes yang cocok';
-  for (let p = 120; p <= 720; p += 8) {
-    const a = mem.ptr(base + p);
-    const b = mem.ptr(base + p + 8);
-    if (a === null || b === null || !(a < b) || b - a > 0x40000000) continue;
-    if (!mem.isIn(a, PF_R) || !mem.isIn(b - 1, PF_R)) continue;
-    if (!(b - a >= 4096)) continue;
-
-    for (let q = p + 16; q <= p + 16 + 120; q += 8) {
-      const tl = readTypelinkSlice(mem, base, q, a, b);
-      if (typeof tl === 'string') {
-        lastReason = tl;
-        continue;
-      }
-      let textOff = -1;
-      for (let r = 144; r < p; r += 8) {
-        const x = mem.ptr(base + r);
-        const y = mem.ptr(base + r + 8);
-        if (x !== null && y !== null && x <= y && mem.isIn(x, PF_X) && (y === x || mem.isIn(y - 1, PF_X))) {
-          textOff = r;
-          break;
-        }
-      }
-      if (textOff < 0) {
-        lastReason = 'pasangan text/etext tidak ditemukan';
-        continue;
-      }
-      const text = mem.ptr(base + textOff) as number;
-      const etext = mem.ptr(base + textOff + 8) as number;
-      return {
-        info: {
-          va: base,
-          layout: `generik (types@+${p}, typelinks@+${q})`,
-          pcHeaderVa: pc ? pc.va : 0,
-          text,
-          etext,
-          types: a,
-          etypes: b,
-          typelinksVa: tl.va,
-          typelinkOffsets: tl.offsets,
-          typelinkSampled: tl.sampled,
-          typelinkValid: tl.valid,
-          score: 3,
-        },
-        reason: '',
-      };
-    }
-  }
-  return { info: null, reason: `${at}: ${lastReason}` };
 }
 
 /** Kumpulkan slot 8-byte yang (setelah relokasi) menunjuk ke VA pcHeader. */
@@ -602,37 +730,21 @@ function collectCandidateSlots(mem: GoMemory, pcVa: number): number[] {
 export function findModuledata(
   mem: GoMemory,
   pcHeaders: PcHeaderInfo[],
-  goMinor: number,
+  _goMinor: number,
   symbolCandidates: number[],
 ): ModuleDataScan {
-  const layouts = orderedLayouts(goMinor);
-  const rejections: string[] = [];
-  let candidatesChecked = 0;
+  const details: ModuleDataCandidateDiag[] = [];
   let best: ModuleDataInfo | null = null;
 
   const consider = (base: number, pc: PcHeaderInfo | null): void => {
-    candidatesChecked++;
-    let local: ModuleDataInfo | null = null;
-    for (const layout of layouts) {
-      const res = validateWithLayout(mem, base, layout, pc);
-      if (res.info) {
-        local = res.info;
-        break;
-      }
-      if (rejections.length < 24) rejections.push(res.reason);
-    }
-    if (!local) {
-      const res = validateGeneric(mem, base, pc);
-      if (res.info) local = res.info;
-      else if (rejections.length < 24) rejections.push(res.reason);
-    }
-    if (local && (!best || local.score > best.score)) best = local;
+    const res = analyzeCandidate(mem, base, pc);
+    details.push(res.diag);
+    if (res.info && (!best || res.info.score > best.score)) best = res.info;
   };
 
   const seen = new Set<number>();
   for (const pc of pcHeaders) {
-    const slots = collectCandidateSlots(mem, pc.va);
-    for (const base of slots) {
+    for (const base of collectCandidateSlots(mem, pc.va)) {
       if (seen.has(base)) continue;
       seen.add(base);
       consider(base, pc);
@@ -642,10 +754,14 @@ export function findModuledata(
     if (seen.has(sym)) continue;
     seen.add(sym);
     const pointed = mem.ptr(sym);
-    const pc = pcHeaders.find((h) => h.va === pointed) ?? null;
-    consider(sym, pc);
+    consider(sym, pcHeaders.find((h) => h.va === pointed) ?? null);
   }
 
+  const rejections: string[] = [];
+  for (const d of details) {
+    if (d.accepted) continue;
+    for (const r of d.rejections) rejections.push(`moduledata 0x${d.va.toString(16)}: ${r}`);
+  }
   const lastRejection = rejections.length > 0 ? rejections[rejections.length - 1] : '';
-  return { found: best, candidatesChecked, lastRejection, rejections };
+  return { found: best, candidatesChecked: details.length, lastRejection, rejections, details };
 }
