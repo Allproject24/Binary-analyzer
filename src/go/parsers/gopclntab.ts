@@ -1,6 +1,8 @@
 import type { GopclntabMeta } from '../types';
 import type { ParsedElfFile } from '../../core/elf';
-import { PT_LOAD, readCString, safeToNumber, vaddrToOffset } from '../../core/elf';
+import { PT_LOAD, SHT_DYNSYM, readCString, safeToNumber, vaddrToOffset } from '../../core/elf';
+import { parseElfSymTable } from '../../core/elf/symbolBase';
+import { buildPieRelocMap } from './goReloc';
 
 export interface GopclntabSymbolEntry {
   entryAddr: number;
@@ -309,6 +311,37 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   const nfunc = readPtr(baseOffset + 8);
   const nfiles = readPtr(baseOffset + 8 + p);
   let textStart = readPtr(baseOffset + 8 + 2 * p);
+  const rawTextStartFieldOff = baseOffset + 8 + 2 * p;
+  let textStartRelocResolved = false;
+
+  // Layer 1: Apply PIE relocation (R_AARCH64_RELATIVE / etc.) to pcHeader.textStart
+  try {
+    let fieldVaddr = 0;
+    for (const s of elf.sections) {
+      if (s.addr > 0 && rawTextStartFieldOff >= s.offset && rawTextStartFieldOff < s.offset + s.size) {
+        fieldVaddr = s.addr + (rawTextStartFieldOff - s.offset);
+        break;
+      }
+    }
+    if (fieldVaddr === 0) {
+      for (const ph of elf.programHeaders) {
+        if (ph.type === PT_LOAD && rawTextStartFieldOff >= ph.offset && rawTextStartFieldOff < ph.offset + ph.filesz) {
+          fieldVaddr = ph.vaddr + (rawTextStartFieldOff - ph.offset);
+          break;
+        }
+      }
+    }
+    if (fieldVaddr > 0) {
+      const reloc = buildPieRelocMap(elf);
+      const relocated = reloc.map.get(fieldVaddr);
+      if (relocated !== undefined && relocated > 0) {
+        textStart = relocated;
+        textStartRelocResolved = true;
+      }
+    }
+  } catch {
+    // Non-fatal: fall through to dynsym / prologue validation
+  }
   const funcnameOffset = readPtr(baseOffset + 8 + 3 * p);
   const cuOffset = readPtr(baseOffset + 8 + 4 * p);
   const filetabOffset = readPtr(baseOffset + 8 + 5 * p);
@@ -329,110 +362,172 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   const pclnBase = baseOffset + pclnOffset;
   const tableEnd = Math.min(bytes.length, baseOffset + tableSize);
 
-  // Calibrate textStart against ARM64 Go function prologues in PF_X segments
-  const sampleCount = Math.min(nfunc, 48);
-  const sampleOffsets: number[] = [];
-  for (let i = 0; i < sampleCount; i++) {
-    const ftPos = pclnBase + i * 8;
-    if (ftPos + 8 > tableEnd) break;
-    sampleOffsets.push(view.getUint32(ftPos, le));
-  }
-
-  const isGoPrologueWord = (w: number): boolean => {
-    // UDF #0 padding is a strong negative signal (handled separately)
-    // LDR X16, [X28, #imm] (unsigned offset, 64-bit): 0xf9400390..0xf97ffc90 (Rn=28, Rt=16)
-    if ((w & 0xffc003ff) === 0xf9400390) return true;
-    // SUB X16, SP, #imm / SUB X17, SP, #imm
-    if ((w & 0xff0003fe) === 0xd10003f0) return true;
-    // SUB SP, SP, #imm
-    if ((w & 0xff0003ff) === 0xd10003ff) return true;
-    // STR X30, [SP, #-imm]! (pre-indexed)
-    if ((w & 0xffc00fff) === 0xf8000ffe) return true;
-    // STP X29, X30, [SP, #-imm]!
-    if ((w & 0xffc07fff) === 0xa9807bfd) return true;
-    // BTI / PACIBSP / AUTIBSP hints
-    if ((w & 0xfffff01f) === 0xd503201f) return true;
-    // MOV X16, SP / MOV X29, SP
-    if (w === 0x910003f0 || w === 0x910003fd) return true;
-    // CMP SP, X16
-    if (w === 0xeb1003ff) return true;
-    // Direct leaf return / branch
-    if (w === 0xd65f03c0) return true;
-    return false;
-  };
-
-  const scoreCandidate = (candTextStart: number): { score: number; matches: number; udfHits: number } => {
-    let score = 0;
-    let matches = 0;
-    let udfHits = 0;
-    for (const off of sampleOffsets) {
-      const va = candTextStart + off;
-      if (va <= 0 || va % 4 !== 0) continue;
-      // Must sit in PF_X PT_LOAD
-      let inExec = false;
-      for (const ph of elf.programHeaders) {
-        if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && va >= ph.vaddr && va < ph.vaddr + ph.filesz) {
-          inExec = true;
-          break;
+  // Layer 2: Authoritative .dynsym cross-check (exact Go symbol match -> dynsym.addr - entryOff)
+  let textStartFromDynsym = false;
+  if (nfunc > 0 && pclnBase < tableEnd && funcnameBase < tableEnd) {
+    const dyns = parseElfSymTable(elf, SHT_DYNSYM, 'dynsym', undefined, {
+      includeAllTypes: false,
+    });
+    const dynByName = new Map<string, number>();
+    for (const d of dyns) {
+      if (d.fullName && d.address > 0 && d.elfType === 2) {
+        dynByName.set(d.fullName, d.address);
+      }
+    }
+    if (dynByName.size > 0) {
+      const deltaVotes = new Map<number, number>();
+      const checkLimit = Math.min(nfunc, 20_000);
+      for (let i = 0; i < checkLimit; i++) {
+        const ftPos = pclnBase + i * 8;
+        if (ftPos + 8 > tableEnd) break;
+        const entryOff = view.getUint32(ftPos, le);
+        const funcOff = view.getUint32(ftPos + 4, le);
+        const funcDataPos = pclnBase + funcOff;
+        if (funcDataPos + 8 > tableEnd) continue;
+        const nameOff = view.getInt32(funcDataPos + 4, le);
+        if (nameOff < 0 || funcnameBase + nameOff >= tableEnd) continue;
+        const name = readCString(bytes, funcnameBase + nameOff, 256);
+        const dynAddr = dynByName.get(name);
+        if (dynAddr !== undefined && dynAddr > entryOff) {
+          const candBase = dynAddr - entryOff;
+          if (candBase > 0 && candBase % 4 === 0) {
+            deltaVotes.set(candBase, (deltaVotes.get(candBase) ?? 0) + 1);
+          }
         }
       }
-      if (!inExec) continue;
-      const fOff = vaddrToOffset(va, elf.programHeaders, elf.sections);
-      if (fOff === null || fOff < 0 || fOff + 8 > bytes.length) continue;
-      const w0 = view.getUint32(fOff, le) >>> 0;
-      const w1 = view.getUint32(fOff + 4, le) >>> 0;
-      if (w0 === 0) {
-        udfHits++;
-        score -= 3;
-      } else if (isGoPrologueWord(w0)) {
-        matches++;
-        score += 3;
-      } else if (isGoPrologueWord(w1)) {
-        matches++;
-        score += 1;
+      let topBase = 0;
+      let topVotes = 0;
+      for (const [base, votes] of deltaVotes.entries()) {
+        if (votes > topVotes) {
+          topVotes = votes;
+          topBase = base;
+        }
+      }
+      if (topBase > 0 && topVotes >= 1) {
+        textStart = topBase;
+        textStartFromDynsym = true;
       }
     }
-    return { score, matches, udfHits };
-  };
-
-  const deltaSet = new Set<number>([0, -0x100, 0x100]);
-  const textSec = elf.sectionByName.get('.text');
-  if (textSec && textSec.addr > 0) {
-    deltaSet.add(textSec.addr - textStart);
   }
-  for (const ph of elf.programHeaders) {
-    if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && ph.vaddr > 0) {
-      deltaSet.add(ph.vaddr - textStart);
+
+  // Layer 3: Improved ARM64 prologue & function-boundary verification
+  // Only emits a warning if pcHeader was neither relocated cleanly nor confirmed by dynsym,
+  // or if heuristic calibration genuinely had to override a mismatched textStart.
+  if (!textStartFromDynsym) {
+    const sampleEntries: Array<{ off: number; size: number }> = [];
+    const scanMax = Math.min(nfunc, 2000);
+    for (let i = 0; i < scanMax && sampleEntries.length < 96; i++) {
+      const ftPos = pclnBase + i * 8;
+      if (ftPos + 12 > tableEnd) break;
+      const off = view.getUint32(ftPos, le);
+      const nextOff = view.getUint32(ftPos + 8, le);
+      const sz = nextOff > off ? nextOff - off : 0;
+      // Prefer non-leaf functions (>= 32B) so prologue checks aren't skewed by tiny atomic stubs
+      if (sz >= 32) {
+        sampleEntries.push({ off, size: sz });
+      }
+    }
+    if (sampleEntries.length === 0) {
+      for (let i = 0; i < Math.min(nfunc, 64); i++) {
+        const ftPos = pclnBase + i * 8;
+        if (ftPos + 8 > tableEnd) break;
+        sampleEntries.push({ off: view.getUint32(ftPos, le), size: 0 });
+      }
+    }
+
+    const isGoPrologueWord = (w: number): boolean => {
+      // LDR X16/X17, [X28, #imm] (stackguard0 load)
+      if ((w & 0xffc003fe) === 0xf9400390) return true;
+      // SUB X16/X17, SP, #imm or SUB SP, SP, #imm
+      if ((w & 0xff0003fe) === 0xd10003f0 || (w & 0xff0003ff) === 0xd10003ff) return true;
+      // STR X30, [SP, #-imm]! (pre-indexed frame save)
+      if ((w & 0xffc00fff) === 0xf8000ffe) return true;
+      // STP X29, X30, [SP, #-imm]!
+      if ((w & 0xffc07fff) === 0xa9807bfd) return true;
+      // BTI / PACIBSP / AUTIBSP hints
+      if ((w & 0xfffff01f) === 0xd503201f) return true;
+      // MOV X16, SP / MOV X29, SP / CMP SP, X16
+      if (w === 0x910003f0 || w === 0x910003fd || w === 0xeb1003ff) return true;
+      return false;
+    };
+
+    const scoreCandidate = (candTextStart: number): { score: number; matches: number; udfHits: number } => {
+      let score = 0;
+      let matches = 0;
+      let udfHits = 0;
+      for (const ent of sampleEntries) {
+        const va = candTextStart + ent.off;
+        if (va <= 0 || va % 4 !== 0) continue;
+        let inExec = false;
+        for (const ph of elf.programHeaders) {
+          if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && va >= ph.vaddr && va < ph.vaddr + ph.filesz) {
+            inExec = true;
+            break;
+          }
+        }
+        if (!inExec) continue;
+        const fOff = vaddrToOffset(va, elf.programHeaders, elf.sections);
+        if (fOff === null || fOff < 0 || fOff + 8 > bytes.length) continue;
+        const w0 = view.getUint32(fOff, le) >>> 0;
+        const prevW = fOff >= 4 ? view.getUint32(fOff - 4, le) >>> 0 : -1;
+        if (w0 === 0) {
+          udfHits++;
+          score -= 4;
+          continue;
+        }
+        const hasPrologue = isGoPrologueWord(w0);
+        const hasBoundary = prevW === 0 || prevW === 0xd65f03c0; // preceded by UDF #0 padding or RET
+        if (hasPrologue) {
+          matches++;
+          score += 3;
+        }
+        if (hasBoundary) {
+          if (!hasPrologue) matches++;
+          score += 2;
+        }
+        if (va % 16 === 0) score += 1;
+      }
+      return { score, matches, udfHits };
+    };
+
+    const deltaSet = new Set<number>([0, -0x100, 0x100]);
+    const textSec = elf.sectionByName.get('.text');
+    if (textSec && textSec.addr > 0) {
+      deltaSet.add(textSec.addr - textStart);
+    }
+    for (const ph of elf.programHeaders) {
+      if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && ph.vaddr > 0) {
+        deltaSet.add(ph.vaddr - textStart);
+      }
+    }
+
+    let bestDelta = 0;
+    let best = scoreCandidate(textStart);
+    for (const d of deltaSet) {
+      if (d === 0) continue;
+      const cand = textStart + d;
+      if (cand <= 0) continue;
+      const res = scoreCandidate(cand);
+      if (res.score > best.score + 4 || (best.udfHits > 0 && res.udfHits === 0 && res.matches > best.matches)) {
+        best = res;
+        bestDelta = d;
+      }
+    }
+
+    if (bestDelta !== 0) {
+      textStart += bestDelta;
+      const sign = bestDelta >= 0 ? '+' : '-';
+      warnings.push(
+        `textStart dikalibrasi sebesar ${sign}0x${Math.abs(bestDelta).toString(16)} (${bestDelta} byte); match prolog/batas: ${best.matches}/${sampleEntries.length}, udf0: ${best.udfHits}.`,
+      );
+    } else if (!textStartRelocResolved && sampleEntries.length > 0 && best.matches === 0) {
+      warnings.push(
+        'Kalibrasi textStart tidak menemukan kecocokan prolog Go yang meyakinkan; nilai asli pcHeader dipertahankan.',
+      );
     }
   }
 
-  let bestDelta = 0;
-  let best = scoreCandidate(textStart);
-  for (const d of deltaSet) {
-    if (d === 0) continue;
-    const cand = textStart + d;
-    if (cand <= 0) continue;
-    const res = scoreCandidate(cand);
-    // Prefer higher score; require meaningfully more prologue matches than 0-delta
-    if (res.score > best.score + 2 || (best.matches === 0 && res.matches > 0)) {
-      best = res;
-      bestDelta = d;
-    }
-  }
-
-  if (bestDelta !== 0) {
-    textStart += bestDelta;
-    const sign = bestDelta >= 0 ? '+' : '-';
-    warnings.push(
-      `textStart dikalibrasi sebesar ${sign}0x${Math.abs(bestDelta).toString(16)} (${bestDelta} byte); match prolog: ${best.matches}/${sampleOffsets.length}.`,
-    );
-  } else if (sampleOffsets.length > 0 && best.matches === 0) {
-    warnings.push(
-      'Kalibrasi textStart tidak menemukan kecocokan prolog Go yang meyakinkan; nilai asli pcHeader dipertahankan.',
-    );
-  }
-
-  const canReadFileLine =
+    const canReadFileLine =
     cuOffset > 0 &&
     filetabOffset > 0 &&
     pctabOffset > 0 &&
