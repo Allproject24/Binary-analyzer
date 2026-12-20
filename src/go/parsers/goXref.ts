@@ -1,7 +1,7 @@
 import type { CallGraphSummary, StringXrefGroupEntry, UnifiedSymbol } from '../../core/types/elf';
 import type { ParsedElfFile } from '../../core/elf';
 import { scanBinaryXrefBase } from '../../core/xref/base';
-import { resolveGoDataAtVaddr } from '../strings/goString';
+import { MAX_GO_STRING_LEN, resolveGoDataAtVaddr } from '../strings/goString';
 
 function deriveGoPkgGroup(pkgName: string, mainPath: string): string {
   if (!pkgName || pkgName === 'unknown' || pkgName === 'global') return 'other';
@@ -31,5 +31,6 @@ export function buildGoXrefAndCallGraph(
     resolveData: resolveGoDataAtVaddr,
     groupNameForSymbol: (sym) => deriveGoPkgGroup(sym.pkgName, mainPath),
     useExplicitLen: true,
+    maxStringLen: MAX_GO_STRING_LEN,
   });
 }

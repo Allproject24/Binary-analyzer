@@ -22,6 +22,63 @@ const GO_SOURCE_PRIORITY: Record<SymbolSource, number> = {
   'bl-target': 1,
 };
 
+/**
+ * Deduplicate Go symbols when the same fullName appears at different addresses
+ * from gopclntab and dynsym/symtab (e.g. PIE trampoline vs actual Go entry).
+ * gopclntab always wins; extra sources are merged into `sources`.
+ */
+function dedupeGoByName(
+  symbols: UnifiedSymbol[],
+): {
+  deduped: UnifiedSymbol[];
+  symbolByAddr: Map<number, UnifiedSymbol>;
+  sourceCounts: Record<SymbolSource, number>;
+  dedupedDuplicates: number;
+} {
+  const gopclntabByName = new Map<string, UnifiedSymbol>();
+  for (const sym of symbols) {
+    if (sym.source === 'gopclntab' && sym.fullName) {
+      if (!gopclntabByName.has(sym.fullName)) {
+        gopclntabByName.set(sym.fullName, sym);
+      }
+    }
+  }
+
+  let dedupedDuplicates = 0;
+  const deduped: UnifiedSymbol[] = [];
+  const symbolByAddr = new Map<number, UnifiedSymbol>();
+  const sourceCounts: Record<SymbolSource, number> = {
+    gopclntab: 0,
+    dynsym: 0,
+    symtab: 0,
+    plt: 0,
+    unwind: 0,
+    'bl-target': 0,
+  };
+
+  for (const sym of symbols) {
+    if (
+      (sym.source === 'dynsym' || sym.source === 'symtab') &&
+      sym.fullName &&
+      gopclntabByName.has(sym.fullName)
+    ) {
+      const winner = gopclntabByName.get(sym.fullName)!;
+      if (winner.address !== sym.address) {
+        if (!winner.sources.includes(sym.source)) {
+          winner.sources = [...winner.sources, sym.source];
+        }
+        dedupedDuplicates++;
+        continue;
+      }
+    }
+    deduped.push(sym);
+    symbolByAddr.set(sym.address, sym);
+    sourceCounts[sym.source] = (sourceCounts[sym.source] ?? 0) + 1;
+  }
+
+  return { deduped, symbolByAddr, sourceCounts, dedupedDuplicates };
+}
+
 export function mergeAndGroupGoSymbols(
   elf: ParsedElfFile,
   gopclntabEntries: GopclntabSymbolEntry[],
@@ -31,6 +88,7 @@ export function mergeAndGroupGoSymbols(
   sourceCounts: Record<SymbolSource, number>;
   symbolByAddr: Map<number, UnifiedSymbol>;
   isHybrid: boolean;
+  dedupedDuplicates: number;
 } {
   const raw: RawSymbol[] = [];
 
@@ -67,9 +125,12 @@ export function mergeAndGroupGoSymbols(
   for (const sym of scanBlTargets(elf, existing)) raw.push(sym);
 
   const merged = mergeSymbolsBase(elf, raw, GO_SOURCE_PRIORITY);
+  const { deduped, symbolByAddr, sourceCounts, dedupedDuplicates } = dedupeGoByName(
+    merged.symbols,
+  );
 
   const pkgMap = new Map<string, { group: GoPackageGroup; fileCounts: Map<string, number> }>();
-  for (const sym of merged.symbols) {
+  for (const sym of deduped) {
     let entry = pkgMap.get(sym.pkgName);
     if (!entry) {
       entry = {
@@ -113,14 +174,15 @@ export function mergeAndGroupGoSymbols(
     .sort((a, b) => b.funcCount - a.funcCount || a.name.localeCompare(b.name));
 
   const isHybrid =
-    merged.sourceCounts.gopclntab > 0 &&
-    (merged.sourceCounts.dynsym > 0 || merged.sourceCounts.plt > 0);
+    sourceCounts.gopclntab > 0 &&
+    (sourceCounts.dynsym > 0 || sourceCounts.plt > 0);
 
   return {
-    symbols: merged.symbols,
+    symbols: deduped,
     packages,
-    sourceCounts: merged.sourceCounts,
-    symbolByAddr: merged.symbolByAddr,
+    sourceCounts,
+    symbolByAddr,
     isHybrid,
+    dedupedDuplicates,
   };
 }

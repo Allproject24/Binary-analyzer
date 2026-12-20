@@ -10,6 +10,7 @@ import {
 } from '../../core/strings/rodata';
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
+export const MAX_GO_STRING_LEN = 4096;
 const MAX_STRING_HEADER_LEN = 8192;
 
 /**
@@ -52,17 +53,17 @@ export function resolveGoStringHeader(
 /**
  * Resolve Go string/data at virtual address:
  * 1. StringHeader {dataPtr u64 @+0, len u64 @+8} when plausible.
- * 2. Else explicitLen / bounded raw fallback via core/strings/rodata.
+ * 2. Else explicitLen / bounded raw fallback via core/strings/rodata (capped at 4096 bytes).
  */
 export function resolveGoDataAtVaddr(
   elf: ParsedElfFile,
   vaddr: number,
-  maxLen = 120,
+  maxLen = MAX_GO_STRING_LEN,
   explicitLen?: number,
 ): ResolvedDataValue | null {
   const headerResolved = resolveGoStringHeader(elf, vaddr, maxLen);
   if (headerResolved) return headerResolved;
-  return resolveRawRodataAtVaddr(elf, vaddr, maxLen, explicitLen);
+  return resolveRawRodataAtVaddr(elf, vaddr, maxLen, explicitLen, Math.min(maxLen, 512));
 }
 
 export function extractGoStringsIndex(
@@ -75,5 +76,6 @@ export function extractGoStringsIndex(
     ['.rodata', '.data', '.data.rel.ro', '.go.buildinfo'],
     query,
     limit,
+    MAX_GO_STRING_LEN,
   );
 }

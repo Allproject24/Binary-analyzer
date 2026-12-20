@@ -16,6 +16,9 @@ import { mergeAndGroupGoSymbols } from './parsers/goSymbols';
 import { buildGoXrefAndCallGraph } from './parsers/goXref';
 import { parseGoRuntimeTypes } from './parsers/goTypes';
 import { buildGoFuncSignatures } from './parsers/goSignatures';
+import { detectGoCgoJni } from './parsers/goCgoJni';
+import { extractGoStaticData } from './parsers/goStaticData';
+import { extractGoItabAndNonStructTypes } from './parsers/goItab';
 import { disassembleAndAnnotateGoFunction } from './disasm/goAnnotator';
 import { extractGoStringsIndex } from './strings/goString';
 
@@ -82,7 +85,11 @@ export async function analyzeGoFile(
 
   onProgress('Mem-parse runtime types & signatures Go…', 82);
   const goTypes = parseGoRuntimeTypes(elf, merged.symbols, { goVersion: buildInfo.goVersion });
-  const goSignatures = buildGoFuncSignatures(merged.symbols, goTypes.structs);
+  const sigResult = buildGoFuncSignatures(merged.symbols, goTypes.structs, elf, pclntab.meta);
+  const goSignatures = sigResult.signatures;
+  const cgoJni = detectGoCgoJni(elf);
+  const staticData = extractGoStaticData(elf);
+  const itabExtras = extractGoItabAndNonStructTypes(elf, goTypes);
 
   const xrefIdx = buildGoXrefAndCallGraph(
     elf,
@@ -96,7 +103,15 @@ export async function analyzeGoFile(
     xrefByAddr.set(entry.addr, entry);
   }
 
-  const warnings = [...elf.warnings, ...pclntab.warnings, ...(goTypes.warning ? [goTypes.warning] : []), ...(goTypes.error ? [goTypes.error] : [])];
+  const warnings = [
+    ...elf.warnings,
+    ...pclntab.warnings,
+    ...(goTypes.warning ? [goTypes.warning] : []),
+    ...(goTypes.error ? [goTypes.error] : []),
+    ...(sigResult.warning ? [sigResult.warning] : []),
+    ...(staticData.warning ? [staticData.warning] : []),
+    ...(itabExtras.warning ? [itabExtras.warning] : []),
+  ];
   const elapsedMs = Math.round(performance.now() - t0);
 
   const summary: GoAnalysisSummary = {
@@ -113,9 +128,13 @@ export async function analyzeGoFile(
     packages: merged.packages,
     sourceCounts: merged.sourceCounts,
     isHybrid: merged.isHybrid,
+    dedupedDuplicates: merged.dedupedDuplicates,
     goTypesCount: goTypes.structs.length,
     goTypes,
     goSignatures,
+    cgoJni,
+    staticData,
+    itabExtras,
     callGraph: xrefIdx.callGraph,
     stringXrefGroups: xrefIdx.stringXrefGroups,
     elapsedMs,

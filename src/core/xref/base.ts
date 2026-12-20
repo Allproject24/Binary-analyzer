@@ -26,6 +26,7 @@ export interface XrefBaseHooks {
   onBranchTarget?: (target: number) => void;
   useExplicitLen?: boolean;
   maxTotalInsns?: number;
+  maxStringLen?: number;
 }
 
 export interface XrefBaseResult {
@@ -98,7 +99,7 @@ export function scanBinaryXrefBase(
     let acc = strMap.get(targetAddr);
     if (!acc || (acc.raw && explicitLen !== undefined)) {
       if (!acc && strMap.size >= 4000) return;
-      const resolved = hooks.resolveData(elf, targetAddr, 120, explicitLen);
+      const resolved = hooks.resolveData(elf, targetAddr, hooks.maxStringLen ?? 120, explicitLen);
       if (
         !resolved ||
         resolved.nonString ||

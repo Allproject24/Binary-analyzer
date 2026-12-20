@@ -509,67 +509,67 @@ export function renderGoExportView(
           </div>
 
           <div class="check-list">
+            <div class="muted tiny"><strong>BACA DULU</strong></div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
-                <div class="check-name mono">report.json</div>
-                <div class="muted tiny">Header ELF64, SHA-256, buildInfo Go, gopclntab &amp; paket</div>
+                <div class="check-name mono">00_START_HERE.md &amp; _meta.json</div>
+                <div class="muted tiny">Entry point, TOC, counts &amp; status JNI/CGO</div>
+              </div>
+            </div>
+            <div class="muted tiny"><strong>RINGKAS</strong></div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">report.json, packages.json, callgraph.json</div>
+                <div class="muted tiny">${formatNumber(summary.packages.length)} paket, buildInfo, gopclntab &amp; call graph</div>
               </div>
             </div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">symbols.csv</div>
-                <div class="muted tiny">${formatNumber(summary.symbols.length)} simbol + file, line_start, line_end</div>
+                <div class="muted tiny">${formatNumber(summary.symbols.length)} simbol dedupe (${summary.dedupedDuplicates} duplikat) + penanda file sumber</div>
               </div>
             </div>
+            <div class="muted tiny"><strong>TYPES</strong></div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
-                <div class="check-name mono">callgraph.json</div>
-                <div class="muted tiny">Adjacency list nodes &amp; edges caller → callee</div>
+                <div class="check-name mono">types.json${summary.itabExtras.itabAvailable ? ', 06_itab.md/.json' : ''}${summary.itabExtras.nonStructTypes.length > 0 ? ', 06_types_*.md' : ''}</div>
+                <div class="muted tiny">${formatNumber(summary.goTypes.structs.length)} struct · ${formatNumber(summary.itabExtras.nonStructTypes.length)} non-struct · ${formatNumber(summary.itabExtras.itabs.length)} itab</div>
               </div>
             </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">packages.json</div>
-                <div class="muted tiny">Daftar ${formatNumber(summary.packages.length)} paket Go, file .go &amp; jumlah fungsi</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">strings_xref.json</div>
-                <div class="muted tiny">Go StringHeader XREF lengkap: string, addr, functions, instructions</div>
-              </div>
-            </div>
-            <div class="check-item">
-              <span class="check-dot">✓</span>
-              <div>
-                <div class="check-name mono">types.json</div>
-                <div class="muted tiny">${formatNumber(summary.goTypes.structs.length)} struct runtime Go + field, offset &amp; jsonTag</div>
-              </div>
-            </div>
+            <div class="muted tiny"><strong>SIGNATURES</strong></div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">signatures.json</div>
-                <div class="muted tiny">${formatNumber(summary.goSignatures.length)} signature fungsi &amp; receiver struct</div>
+                <div class="muted tiny">${formatNumber(summary.goSignatures.length)} signature (_func.argsSize + receiver / null+reason)</div>
               </div>
             </div>
+            <div class="muted tiny"><strong>CONSTANTS</strong></div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">constants.json</div>
-                <div class="muted tiny">Konstanta 64-bit dari urutan MOVZ/MOVK per fungsi</div>
+                <div class="muted tiny">MOVZ/MOVK, imm, CMP imm, ADRP+ADD, literal pool (fungsi prioritas)</div>
               </div>
             </div>
+            <div class="muted tiny"><strong>DATA</strong></div>
+            <div class="check-item">
+              <span class="check-dot">✓</span>
+              <div>
+                <div class="check-name mono">09_data_sections.md/.json &amp; strings_xref.json</div>
+                <div class="muted tiny">${summary.staticData.sections.length} section, ${summary.staticData.symbols.length} simbol global (window 256B), string batas 4096B</div>
+              </div>
+            </div>
+            <div class="muted tiny"><strong>BESAR-RAW</strong></div>
             <div class="check-item">
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">disasm_resolved.md / .txt &amp; skeleton/</div>
-                <div class="muted tiny">Disassembly ARM64 teranotasi, <code>go.mod</code>, <code>.go</code>, <code>_arm64.s</code></div>
+                <div class="muted tiny">Auto-disasm prioritas (hingga 2000 fn / 80.000 insn), <code>go.mod</code>, <code>.go</code>, <code>_arm64.s</code></div>
               </div>
             </div>
           </div>

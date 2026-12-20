@@ -72,7 +72,6 @@ export interface GoPackageGroup {
   symbols: UnifiedSymbol[];
 }
 
-
 export interface GoStructField {
   name: string;
   typName: string;
@@ -170,10 +169,12 @@ export interface GoFuncSignature {
   func: string;
   pkg: string;
   addr: number;
-  argsSize: number;
-  params: GoFuncSignatureParam[];
-  returns: Array<{ typ: string }>;
+  argsSize: number | null;
+  params: GoFuncSignatureParam[] | null;
+  returns: Array<{ typ: string }> | null;
   relatedTypes: string[];
+  source?: string;
+  reason?: string;
 }
 
 export interface GoConstantEntry {
@@ -181,6 +182,76 @@ export interface GoConstantEntry {
   hex: string;
   pc: number;
   reg: string;
+  kind?: 'movz_movk' | 'imm' | 'cmp_imm' | 'adrp_add' | 'literal_pool';
+  insn?: string;
+}
+
+export interface GoCgoJniExport {
+  name: string;
+  addr: number;
+  size: number;
+  kind: 'jni' | 'cgo' | 'export';
+}
+
+export interface GoCgoJniInfo {
+  hasJniOnLoad: boolean;
+  hasJniOnUnload: boolean;
+  hasJavaExports: boolean;
+  hasCgoExports: boolean;
+  jniSymbols: GoCgoJniExport[];
+  cgoExports: GoCgoJniExport[];
+  note: string;
+}
+
+export interface GoDataSectionInfo {
+  name: string;
+  vaddr: number;
+  size: number;
+  offset: number;
+  flags: number;
+}
+
+export interface GoGlobalDataWindow {
+  name: string;
+  vaddr: number;
+  size: number;
+  section: string;
+  windowSize: number;
+  truncated: boolean;
+  hexPreview: string;
+  asciiPreview: string;
+  referencedBy?: string[];
+}
+
+export interface GoStaticDataSummary {
+  sections: GoDataSectionInfo[];
+  symbols: GoGlobalDataWindow[];
+  warning?: string;
+}
+
+export interface GoItabEntry {
+  addr: number;
+  interfaceName: string;
+  concreteType: string;
+  hash: string;
+  methodCount: number;
+}
+
+export interface GoNonStructType {
+  name: string;
+  fullName: string;
+  pkgPath: string;
+  kind: string;
+  size: number;
+  typeOffset: number;
+  detail: string;
+}
+
+export interface GoItabAndExtrasResult {
+  itabs: GoItabEntry[];
+  nonStructTypes: GoNonStructType[];
+  itabAvailable: boolean;
+  warning?: string;
 }
 
 export interface GoAnalysisSummary extends BaseAnalysisSummary {
@@ -190,9 +261,13 @@ export interface GoAnalysisSummary extends BaseAnalysisSummary {
   packages: GoPackageGroup[];
   sourceCounts: Record<SymbolSource, number>;
   isHybrid: boolean;
+  dedupedDuplicates: number;
   goTypesCount: number;
   goTypes: GoTypesParseResult;
   goSignatures: GoFuncSignature[];
+  cgoJni: GoCgoJniInfo;
+  staticData: GoStaticDataSummary;
+  itabExtras: GoItabAndExtrasResult;
 }
 
 export interface GoActiveFileState {

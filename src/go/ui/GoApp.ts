@@ -21,6 +21,12 @@ import { extractGoConstants64 } from '../disasm/goConstants';
 import { renderGoStructDetailView, renderGoTypesListView } from './typesView';
 import { generateGoExportZip } from '../export/goZip';
 import {
+  DEFAULT_MAX_INSNS_PER_FUNC,
+  DEFAULT_MAX_PRIORITY_FUNCS,
+  DEFAULT_MAX_PRIORITY_INSNS,
+  selectPriorityGoFunctions,
+} from '../export/goDisasmPriority';
+import {
   buildGoModeBadge,
   DEPS_PAGE,
   renderGoDepRows,
@@ -650,37 +656,52 @@ export class GoApp {
   }
 
   private async handleExportGoZip(): Promise<void> {
-    this.host.setBusy(true, 'Menyiapkan disassembly Go batch…', 10);
+    this.host.setBusy(true, 'Memilih fungsi prioritas Go…', 10);
     try {
-      const addrSet = new Set<number>(this.file.disasmCache.keys());
-      for (const s of this.file.summary.symbols) {
-        if (addrSet.size >= 100) break;
-        if (s.source === 'gopclntab' && s.size >= 16) {
-          addrSet.add(s.address);
-        }
-      }
-      if (addrSet.size === 0) {
-        for (const s of this.file.summary.symbols.slice(0, 60)) {
-          addrSet.add(s.address);
-        }
-      }
+      const selection = selectPriorityGoFunctions(
+        this.file.summary,
+        this.file.disasmCache.keys(),
+        DEFAULT_MAX_PRIORITY_FUNCS,
+      );
 
+      this.host.updateProgress(
+        `Disassembly prioritas Go (${selection.addresses.length} fungsi)…`,
+        20,
+      );
       const res = await this.host.sendWorker({
         type: 'DISASM_BATCH',
         mode: 'go',
         requestId: this.host.nextReqId(),
         fileId: this.file.fileId,
-        addresses: Array.from(addrSet),
-        maxInstructionsPerFunc: 200,
-        maxTotalInstructions: 16000,
+        addresses: selection.addresses,
+        maxInstructionsPerFunc: DEFAULT_MAX_INSNS_PER_FUNC,
+        maxTotalInstructions: DEFAULT_MAX_PRIORITY_INSNS,
       });
 
       if (res.type === 'DISASM_BATCH_DONE') {
+        // Store priority disassembly results in cache so UI can reuse them
+        let totalInsns = 0;
+        for (const fn of res.results) {
+          this.file.disasmCache.set(fn.symbolAddress, fn);
+          totalInsns += fn.insnCount;
+        }
+        const extraWarnings: string[] = [];
+        if (selection.warning) extraWarnings.push(selection.warning);
+        if (
+          res.results.length < selection.addresses.length &&
+          totalInsns >= DEFAULT_MAX_PRIORITY_INSNS - 64
+        ) {
+          extraWarnings.push(
+            `Auto-disasm prioritas Go mencapai batas instruksi ${DEFAULT_MAX_PRIORITY_INSNS} (${res.results.length}/${selection.addresses.length} fungsi selesai).`,
+          );
+        }
+
         this.host.updateProgress('Mengompresi goZip…', 95);
         const blob = await generateGoExportZip(
           this.file.summary,
           res.results,
           res.allStringsXref,
+          extraWarnings,
         );
         const safeBase = this.file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
         triggerDownloadBlob(blob, `${safeBase}_go_analysis.zip`);

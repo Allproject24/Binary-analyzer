@@ -87,6 +87,7 @@ export function resolveRawRodataAtVaddr(
   vaddr: number,
   maxLen = 120,
   explicitLen?: number,
+  rawCap = MAX_RAW_LEN,
 ): ResolvedDataValue | null {
   const sec = findSectionByVaddr(vaddr, elf.sections);
   const secName = sec?.name || '';
@@ -159,7 +160,7 @@ export function resolveRawRodataAtVaddr(
 
   const rawLen = end - off;
   if (rawLen >= 3 && (printableCount >= Math.floor(rawLen * 0.8) || hasHighUtf8)) {
-    const cappedLen = hitNul ? maxLen : MAX_RAW_LEN;
+    const cappedLen = hitNul ? maxLen : rawCap;
     const decoded = textDecoder.decode(elf.bytes.subarray(off, Math.min(end, off + cappedLen)));
     const { text, truncated } = sanitizePrintable(decoded, cappedLen);
     if (text.length >= 2) {
@@ -201,6 +202,7 @@ export function extractRawStringsIndex(
   sectionNames: ReadonlyArray<string>,
   query = '',
   limit = 400,
+  maxStrLen = 120,
 ): IndexedStringHit[] {
   const results: IndexedStringHit[] = [];
   const q = query.trim().toLowerCase();
@@ -210,7 +212,6 @@ export function extractRawStringsIndex(
   );
 
   const minLen = 4;
-  const maxStrLen = 120;
 
   for (const sec of targetSections) {
     const scanSize = Math.min(sec.size, 6 * 1024 * 1024);
