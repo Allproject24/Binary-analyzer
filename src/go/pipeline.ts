@@ -81,7 +81,7 @@ export async function analyzeGoFile(
   await ensureDisasmEngine();
 
   onProgress('Mem-parse runtime types & signatures Go…', 82);
-  const goTypes = parseGoRuntimeTypes(elf, merged.symbols);
+  const goTypes = parseGoRuntimeTypes(elf, merged.symbols, { goVersion: buildInfo.goVersion });
   const goSignatures = buildGoFuncSignatures(merged.symbols, goTypes.structs);
 
   const xrefIdx = buildGoXrefAndCallGraph(

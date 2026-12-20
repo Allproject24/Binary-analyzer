@@ -12,6 +12,11 @@ export function renderGoTypesListView(
       goTypes.error ||
       goTypes.warning ||
       'Tidak ada metadata runtime type struct Go yang ditemukan pada biner ini.';
+    const steps = goTypes.diagnostics?.steps ?? [];
+    const stepsHtml =
+      steps.length > 0
+        ? `<ul class="alert-list muted tiny">${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ul>`
+        : '';
     return `
       <div class="view-enter stack-12">
         <section class="section">
@@ -20,6 +25,7 @@ export function renderGoTypesListView(
             <div class="center-state">
               <p class="mono"><strong>Metadata tipe tidak tersedia</strong></p>
               <p class="muted small">${escapeHtml(msg)}</p>
+              ${stepsHtml}
             </div>
           </div>
         </section>

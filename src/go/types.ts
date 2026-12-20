@@ -93,12 +93,38 @@ export interface GoStructType {
   fields: GoStructField[];
 }
 
+export interface GoTypesDiagnostics {
+  pcHeaderFound: boolean;
+  pcHeaderVaddr: number;
+  pcHeaderMagic: string;
+  pcHeaderFormat: string;
+  pcHeaderCandidates: number;
+  pieRelocCount: number;
+  relocSource: string;
+  goVersion: string;
+  goVersionSource: string;
+  moduledataCandidates: number;
+  moduledataVaddr: number;
+  moduledataLayout: string;
+  typesVaddr: number;
+  etypesVaddr: number;
+  typelinksVaddr: number;
+  typelinkEntries: number;
+  typesVisited: number;
+  structsRecovered: number;
+  fieldsRejected: number;
+  recoveryMethod: string;
+  lastRejection: string;
+  steps: string[];
+}
+
 export interface GoTypesParseResult {
   found: boolean;
   structs: GoStructType[];
   typelinkCount: number;
   warning?: string;
   error?: string;
+  diagnostics?: GoTypesDiagnostics;
 }
 
 export interface GoFuncSignatureParam {
