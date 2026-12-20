@@ -381,12 +381,15 @@ export function extractGoStaticData(
     };
   };
 
+  const SLICE_HOME_SECTIONS = new Set(['.data', '.data.rel.ro', '.noptrdata']);
   const rankedTier1 = Array.from(tier1Refs.entries()).sort((a, b) => {
+    const aa = a[0] % 8 === 0 ? 1 : 0;
+    const ab = b[0] % 8 === 0 ? 1 : 0;
     const sa = findSectionByVaddr(a[0], elf.sections)?.name ?? '';
     const sb = findSectionByVaddr(b[0], elf.sections)?.name ?? '';
-    const da = DUMPABLE_SECTIONS.has(sa) ? 1 : 0;
-    const db = DUMPABLE_SECTIONS.has(sb) ? 1 : 0;
-    if (da !== db) return db - da;
+    const ha = aa && SLICE_HOME_SECTIONS.has(sa) ? 2 : aa && DUMPABLE_SECTIONS.has(sa) ? 1 : 0;
+    const hb = ab && SLICE_HOME_SECTIONS.has(sb) ? 2 : ab && DUMPABLE_SECTIONS.has(sb) ? 1 : 0;
+    if (ha !== hb) return hb - ha;
     if (b[1].size !== a[1].size) return b[1].size - a[1].size;
     return a[0] - b[0];
   });
@@ -408,6 +411,43 @@ export function extractGoStaticData(
     if (w) {
       symbolWindows.push(w);
       usedAddrs.add(obj.address);
+    }
+  }
+
+  // Fallback: when Tier 1 refs were mostly unaligned .rodata strings, scan 8B-aligned
+  // slots in .data / .data.rel.ro / .noptrdata for real PIE-relocated Go SliceHeaders.
+  let sliceDerefsSoFar = symbolWindows.filter((w) => Boolean(w.slice)).length;
+  if (sliceDerefsSoFar === 0 && symbolWindows.length < MAX_SYMBOL_WINDOWS) {
+    const scanSecs = elf.sections.filter(
+      (s) => SLICE_HOME_SECTIONS.has(s.name) && s.size >= 24 && s.addr > 0,
+    );
+    const MAX_SLICE_SCAN_PER_SEC = 512 * 1024;
+    for (const sec of scanSecs) {
+      if (symbolWindows.length >= MAX_SYMBOL_WINDOWS || sliceDerefsSoFar >= 64) break;
+      const startOff = sec.addr % 8 === 0 ? 0 : 8 - (sec.addr % 8);
+      const limit = Math.min(sec.size - 24, MAX_SLICE_SCAN_PER_SEC);
+      for (let off = startOff; off <= limit; off += 8) {
+        if (symbolWindows.length >= MAX_SYMBOL_WINDOWS || sliceDerefsSoFar >= 64) break;
+        const candVa = sec.addr + off;
+        if (usedAddrs.has(candVa)) continue;
+        const ptr = mem.ptr(candVa) ?? 0;
+        if (ptr <= 0 || ptr === candVa) continue;
+        const len = mem.rawU64(candVa + 8) ?? 0;
+        const cap = mem.rawU64(candVa + 16) ?? 0;
+        if (len <= 0 || len > 1_000_000 || cap < len || cap > 10_000_000) continue;
+        if (!mem.isIn(ptr, PF_R) && !isVaddrInPtLoad(ptr, elf.programHeaders)) continue;
+        const tSec = findSectionByVaddr(ptr, elf.sections);
+        const tOff = vaddrToOffset(ptr, elf.programHeaders, elf.sections);
+        if (!tSec || !DUMPABLE_SECTIONS.has(tSec.name) || tOff === null || tOff < 0 || tOff >= elf.bytes.length) continue;
+        // Require target byte span to stay within target section (strong false-positive filter)
+        if (len > tSec.addr + tSec.size - ptr) continue;
+        const w = buildWindow(candVa, `${sec.name}+0x${off.toString(16)}`, 24, [`scan:${sec.name}`]);
+        if (w && w.slice) {
+          symbolWindows.push(w);
+          usedAddrs.add(candVa);
+          sliceDerefsSoFar++;
+        }
+      }
     }
   }
 
