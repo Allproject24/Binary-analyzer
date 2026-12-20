@@ -198,10 +198,25 @@ function decodeFuncType(
   }
 
   const hasUncommon = (insp.tflag & TFLAG_UNCOMMON) !== 0;
-  const arrStart = funcTypeVa + 56 + (hasUncommon ? 16 : 0);
   const total = inCount + outCount;
-  if (total > 0 && !mem.isIn(arrStart, PF_R)) {
-    return { decoded: null, error: 'layout versi tidak didukung' };
+  // Try candidate pointer array offsets for Go 1.17-1.27+ layout resilience
+  const candidateOffsets = hasUncommon ? [72, 56, 64] : [56, 64, 72];
+  let arrStart = funcTypeVa + candidateOffsets[0];
+  if (total > 0) {
+    let picked = -1;
+    for (const off of candidateOffsets) {
+      const cand = funcTypeVa + off;
+      if (!mem.isIn(cand, PF_R)) continue;
+      const p0 = mem.ptr(cand);
+      if (p0 !== null && p0 >= typesBase && p0 < etypes && mem.isIn(p0, PF_R)) {
+        picked = cand;
+        break;
+      }
+    }
+    if (picked < 0) {
+      return { decoded: null, error: 'layout versi tidak didukung' };
+    }
+    arrStart = picked;
   }
 
   const params: GoFuncSignatureParam[] = [];
@@ -402,7 +417,7 @@ export function buildGoFuncSignatures(
   elf?: ParsedElfFile,
   gopclntab?: GopclntabMeta,
   goTypes?: GoTypesParseResult,
-): { signatures: GoFuncSignature[]; warning?: string } {
+): { signatures: GoFuncSignature[]; causeBreakdown: Record<string, number>; warning?: string } {
   const { argsByAddr, warning } = extractArgsSizeFromGopclntab(elf, gopclntab);
   const methodTypeByAddr = buildMethodFuncTypeMap(elf, gopclntab, goTypes);
 
@@ -421,6 +436,8 @@ export function buildGoFuncSignatures(
   }
 
   const out: GoFuncSignature[] = [];
+  const causeBreakdown: Record<string, number> = {};
+  const bumpCause = (key: string) => { causeBreakdown[key] = (causeBreakdown[key] ?? 0) + 1; };
 
   for (const sym of symbols) {
     if (sym.source !== 'gopclntab') continue;
@@ -437,6 +454,7 @@ export function buildGoFuncSignatures(
       sources.push('funcType');
       const recvTyp = exactMethod.params[0]?.typ.replace(/^\*/, '');
       if (recvTyp && structByFull.has(recvTyp)) related.add(recvTyp);
+      bumpCause(exactMethod.reason ? 'resolved_partial' : 'resolved');
       out.push({
         func: sym.fullName,
         pkg: sym.pkgName,
@@ -501,6 +519,7 @@ export function buildGoFuncSignatures(
       reason = 'signature tidak tersedia';
     }
 
+    bumpCause(reason || 'signature tidak tersedia');
     out.push({
       func: sym.fullName,
       pkg: sym.pkgName,
@@ -514,5 +533,5 @@ export function buildGoFuncSignatures(
     });
   }
 
-  return { signatures: out, warning };
+  return { signatures: out, causeBreakdown, warning };
 }

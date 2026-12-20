@@ -211,6 +211,17 @@ export interface GoDataSectionInfo {
   flags: number;
 }
 
+export interface GoSliceDerefInfo {
+  ptr: number;
+  len: number;
+  cap: number;
+  dereferencedSize: number;
+  dereferencedHex: string;
+  asciiPreview?: string;
+  truncated: boolean;
+  note: string;
+}
+
 export interface GoGlobalDataWindow {
   name: string;
   vaddr: number;
@@ -221,12 +232,14 @@ export interface GoGlobalDataWindow {
   hexPreview: string;
   asciiPreview: string;
   referencedBy?: string[];
+  slice?: GoSliceDerefInfo;
 }
 
 export interface GoStaticDataSummary {
   sections: GoDataSectionInfo[];
   symbols: GoGlobalDataWindow[];
   symbolWindows: GoGlobalDataWindow[];
+  sliceDerefsCount: number;
   note?: string;
   warning?: string;
 }
@@ -295,6 +308,7 @@ export interface GoAnalysisSummary extends BaseAnalysisSummary {
   goTypesCount: number;
   goTypes: GoTypesParseResult;
   goSignatures: GoFuncSignature[];
+  signaturesCauseBreakdown: Record<string, number>;
   cgoJni: GoCgoJniInfo;
   staticData: GoStaticDataSummary;
   itabExtras: GoItabAndExtrasResult;

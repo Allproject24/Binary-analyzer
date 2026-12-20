@@ -134,6 +134,7 @@ export async function analyzeGoFile(
     goTypesCount: goTypes.structs.length,
     goTypes,
     goSignatures,
+    signaturesCauseBreakdown: sigResult.causeBreakdown,
     cgoJni,
     staticData,
     itabExtras,

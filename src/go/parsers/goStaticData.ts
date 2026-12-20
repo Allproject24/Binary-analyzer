@@ -4,6 +4,8 @@ import {
   SHT_DYNSYM,
   SHT_SYMTAB,
   findSectionByVaddr,
+  isVaddrInPtLoad,
+  safeToNumber,
   vaddrToOffset,
 } from '../../core/elf';
 import { parseElfSymTable } from '../../core/elf/symbolBase';
@@ -12,6 +14,7 @@ import type {
   GoDataSectionInfo,
   GoGlobalDataWindow,
   GoModuleDep,
+  GoSliceDerefInfo,
   GoStaticDataSummary,
 } from '../types';
 
@@ -180,6 +183,7 @@ export function extractGoStaticData(
       sections: [],
       symbols: [],
       symbolWindows: [],
+      sliceDerefsCount: 0,
       note: 'Tidak ada section .rodata/.data yang ditemukan pada ELF.',
       warning: 'Tidak ada section .rodata/.data yang ditemukan pada ELF.',
     };
@@ -251,18 +255,70 @@ export function extractGoStaticData(
     }
 
     const end = Math.min(elf.bytes.length, off + clampedLen);
-    const slice = elf.bytes.subarray(off, end);
-    const { hexPreview, asciiPreview } = bytesToHexAscii(slice);
+    const rawSlice = elf.bytes.subarray(off, end);
+    const { hexPreview, asciiPreview } = bytesToHexAscii(rawSlice);
+
+    // Check for Go 64-bit SliceHeader { ptr uintptr, len int, cap int } (24 bytes)
+    let sliceInfo: GoSliceDerefInfo | undefined;
+    if (off + 24 <= elf.bytes.length && vaddr % 8 === 0) {
+      const le = elf.header.littleEndian;
+      const ptr = safeToNumber(elf.view.getBigUint64(off, le));
+      const len = safeToNumber(elf.view.getBigUint64(off + 8, le));
+      const cap = safeToNumber(elf.view.getBigUint64(off + 16, le));
+      if (
+        ptr > 0 &&
+        len > 0 &&
+        len <= 1_000_000 &&
+        cap >= len &&
+        cap <= 10_000_000 &&
+        isVaddrInPtLoad(ptr, elf.programHeaders)
+      ) {
+        const targetSec = findSectionByVaddr(ptr, elf.sections);
+        const targetOff = vaddrToOffset(ptr, elf.programHeaders, elf.sections);
+        if (
+          targetSec &&
+          DUMPABLE_SECTIONS.has(targetSec.name) &&
+          targetOff !== null &&
+          targetOff >= 0 &&
+          targetOff < elf.bytes.length
+        ) {
+          const targetMaxSec = Math.max(0, targetSec.addr + targetSec.size - ptr);
+          const derefLen = Math.min(len, MAX_WINDOW_BYTES, targetMaxSec, elf.bytes.length - targetOff);
+          if (derefLen > 0) {
+            const targetBytes = elf.bytes.subarray(targetOff, targetOff + derefLen);
+            let printable = 0;
+            for (let k = 0; k < targetBytes.length; k++) {
+              const b = targetBytes[k];
+              if ((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d) printable++;
+            }
+            const isPrintable = printable >= Math.ceil(targetBytes.length * 0.8);
+            const deref = bytesToHexAscii(targetBytes);
+            sliceInfo = {
+              ptr,
+              len,
+              cap,
+              dereferencedSize: derefLen,
+              dereferencedHex: deref.hexPreview,
+              ...(isPrintable ? { asciiPreview: deref.asciiPreview } : {}),
+              truncated: len > derefLen,
+              note: isPrintable ? 'slice of bytes/printable' : 'slice data (non-printable)',
+            };
+          }
+        }
+      }
+    }
+
     return {
       name,
       vaddr,
-      size: declaredSize || slice.length,
+      size: declaredSize || rawSlice.length,
       section: sec.name,
-      windowSize: slice.length,
-      truncated: declaredSize > slice.length || maxSecBytes > slice.length,
+      windowSize: rawSlice.length,
+      truncated: declaredSize > rawSlice.length || maxSecBytes > rawSlice.length,
       hexPreview,
       asciiPreview,
       ...(refBy && refBy.length > 0 ? { referencedBy: refBy } : {}),
+      ...(sliceInfo ? { slice: sliceInfo } : {}),
     };
   };
 
@@ -309,10 +365,12 @@ export function extractGoStaticData(
       ? `${symbolWindows.length} window byte terbatas (maks ${MAX_WINDOW_BYTES}B/simbol, di-clamp ke batas section) dari referensi fungsi Tier 1 dan simbol global.`
       : 'Tidak ada simbol global atau referensi data Tier 1 yang terdeteksi di section .rodata/.data.';
 
+  const sliceDerefsCount = symbolWindows.filter((w) => Boolean(w.slice)).length;
   return {
     sections,
     symbols: symbolWindows,
     symbolWindows,
+    sliceDerefsCount,
     note,
   };
 }

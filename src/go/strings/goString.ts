@@ -63,7 +63,7 @@ export function resolveGoDataAtVaddr(
 ): ResolvedDataValue | null {
   const headerResolved = resolveGoStringHeader(elf, vaddr, maxLen);
   if (headerResolved) return headerResolved;
-  return resolveRawRodataAtVaddr(elf, vaddr, maxLen, explicitLen, Math.min(maxLen, 512));
+  return resolveRawRodataAtVaddr(elf, vaddr, maxLen, explicitLen, maxLen);
 }
 
 export function extractGoStringsIndex(

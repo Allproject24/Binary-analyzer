@@ -1,6 +1,6 @@
 import type { GopclntabMeta } from '../types';
 import type { ParsedElfFile } from '../../core/elf';
-import { readCString, safeToNumber } from '../../core/elf';
+import { PT_LOAD, readCString, safeToNumber, vaddrToOffset } from '../../core/elf';
 
 export interface GopclntabSymbolEntry {
   entryAddr: number;
@@ -328,6 +328,109 @@ export function parseGopclntab(elf: ParsedElfFile): GopclntabParseResult {
   const pctabBase = baseOffset + pctabOffset;
   const pclnBase = baseOffset + pclnOffset;
   const tableEnd = Math.min(bytes.length, baseOffset + tableSize);
+
+  // Calibrate textStart against ARM64 Go function prologues in PF_X segments
+  const sampleCount = Math.min(nfunc, 48);
+  const sampleOffsets: number[] = [];
+  for (let i = 0; i < sampleCount; i++) {
+    const ftPos = pclnBase + i * 8;
+    if (ftPos + 8 > tableEnd) break;
+    sampleOffsets.push(view.getUint32(ftPos, le));
+  }
+
+  const isGoPrologueWord = (w: number): boolean => {
+    // UDF #0 padding is a strong negative signal (handled separately)
+    // LDR X16, [X28, #imm] (unsigned offset, 64-bit): 0xf9400390..0xf97ffc90 (Rn=28, Rt=16)
+    if ((w & 0xffc003ff) === 0xf9400390) return true;
+    // SUB X16, SP, #imm / SUB X17, SP, #imm
+    if ((w & 0xff0003fe) === 0xd10003f0) return true;
+    // SUB SP, SP, #imm
+    if ((w & 0xff0003ff) === 0xd10003ff) return true;
+    // STR X30, [SP, #-imm]! (pre-indexed)
+    if ((w & 0xffc00fff) === 0xf8000ffe) return true;
+    // STP X29, X30, [SP, #-imm]!
+    if ((w & 0xffc07fff) === 0xa9807bfd) return true;
+    // BTI / PACIBSP / AUTIBSP hints
+    if ((w & 0xfffff01f) === 0xd503201f) return true;
+    // MOV X16, SP / MOV X29, SP
+    if (w === 0x910003f0 || w === 0x910003fd) return true;
+    // CMP SP, X16
+    if (w === 0xeb1003ff) return true;
+    // Direct leaf return / branch
+    if (w === 0xd65f03c0) return true;
+    return false;
+  };
+
+  const scoreCandidate = (candTextStart: number): { score: number; matches: number; udfHits: number } => {
+    let score = 0;
+    let matches = 0;
+    let udfHits = 0;
+    for (const off of sampleOffsets) {
+      const va = candTextStart + off;
+      if (va <= 0 || va % 4 !== 0) continue;
+      // Must sit in PF_X PT_LOAD
+      let inExec = false;
+      for (const ph of elf.programHeaders) {
+        if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && va >= ph.vaddr && va < ph.vaddr + ph.filesz) {
+          inExec = true;
+          break;
+        }
+      }
+      if (!inExec) continue;
+      const fOff = vaddrToOffset(va, elf.programHeaders, elf.sections);
+      if (fOff === null || fOff < 0 || fOff + 8 > bytes.length) continue;
+      const w0 = view.getUint32(fOff, le) >>> 0;
+      const w1 = view.getUint32(fOff + 4, le) >>> 0;
+      if (w0 === 0) {
+        udfHits++;
+        score -= 3;
+      } else if (isGoPrologueWord(w0)) {
+        matches++;
+        score += 3;
+      } else if (isGoPrologueWord(w1)) {
+        matches++;
+        score += 1;
+      }
+    }
+    return { score, matches, udfHits };
+  };
+
+  const deltaSet = new Set<number>([0, -0x100, 0x100]);
+  const textSec = elf.sectionByName.get('.text');
+  if (textSec && textSec.addr > 0) {
+    deltaSet.add(textSec.addr - textStart);
+  }
+  for (const ph of elf.programHeaders) {
+    if (ph.type === PT_LOAD && (ph.flags & 0x1) !== 0 && ph.vaddr > 0) {
+      deltaSet.add(ph.vaddr - textStart);
+    }
+  }
+
+  let bestDelta = 0;
+  let best = scoreCandidate(textStart);
+  for (const d of deltaSet) {
+    if (d === 0) continue;
+    const cand = textStart + d;
+    if (cand <= 0) continue;
+    const res = scoreCandidate(cand);
+    // Prefer higher score; require meaningfully more prologue matches than 0-delta
+    if (res.score > best.score + 2 || (best.matches === 0 && res.matches > 0)) {
+      best = res;
+      bestDelta = d;
+    }
+  }
+
+  if (bestDelta !== 0) {
+    textStart += bestDelta;
+    const sign = bestDelta >= 0 ? '+' : '-';
+    warnings.push(
+      `textStart dikalibrasi sebesar ${sign}0x${Math.abs(bestDelta).toString(16)} (${bestDelta} byte); match prolog: ${best.matches}/${sampleOffsets.length}.`,
+    );
+  } else if (sampleOffsets.length > 0 && best.matches === 0) {
+    warnings.push(
+      'Kalibrasi textStart tidak menemukan kecocokan prolog Go yang meyakinkan; nilai asli pcHeader dipertahankan.',
+    );
+  }
 
   const canReadFileLine =
     cuOffset > 0 &&
