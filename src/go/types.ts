@@ -226,7 +226,26 @@ export interface GoGlobalDataWindow {
 export interface GoStaticDataSummary {
   sections: GoDataSectionInfo[];
   symbols: GoGlobalDataWindow[];
+  symbolWindows: GoGlobalDataWindow[];
+  note?: string;
   warning?: string;
+}
+
+export interface GoDisasmTierStats {
+  tier1Eligible: number;
+  tier1Disassembled: number;
+  tier1Truncated: number;
+  tier1Insns: number;
+  tier2Eligible: number;
+  tier2Disassembled: number;
+  tier2Truncated: number;
+  tier2Insns: number;
+  tier3Eligible: number;
+  tier3Disassembled: number;
+  tier3Truncated: number;
+  tier3Insns: number;
+  totalBudgetInsns: number;
+  tierHitLimit: string | null;
 }
 
 export interface GoItabEntry {
@@ -268,6 +287,7 @@ export interface GoAnalysisSummary extends BaseAnalysisSummary {
   cgoJni: GoCgoJniInfo;
   staticData: GoStaticDataSummary;
   itabExtras: GoItabAndExtrasResult;
+  optionalNotes: string[];
 }
 
 export interface GoActiveFileState {

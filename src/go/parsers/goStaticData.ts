@@ -1,4 +1,5 @@
 import type { ParsedElfFile } from '../../core/elf';
+import type { UnifiedSymbol } from '../../core/types/elf';
 import {
   SHT_DYNSYM,
   SHT_SYMTAB,
@@ -6,9 +7,11 @@ import {
   vaddrToOffset,
 } from '../../core/elf';
 import { parseElfSymTable } from '../../core/elf/symbolBase';
+import { classifyGoPackageTier } from '../export/goDisasmPriority';
 import type {
   GoDataSectionInfo,
   GoGlobalDataWindow,
+  GoModuleDep,
   GoStaticDataSummary,
 } from '../types';
 
@@ -21,11 +24,16 @@ const TARGET_DATA_SECTIONS = new Set([
   '.noptrbss',
 ]);
 
-const MAX_WINDOW_BYTES = 256;
-const MAX_EXPORTED_SYMBOLS = 120;
+const DUMPABLE_SECTIONS = new Set([
+  '.rodata',
+  '.data',
+  '.data.rel.ro',
+  '.noptrdata',
+]);
 
-const INTERESTING_GLOBAL_RE =
-  /(key|pair|salt|nonce|dist|utls|tls|noise|dns|kcp|config|seed|magic|table|header|cert|proto|lut|sbox|poly)/i;
+const MAX_WINDOW_BYTES = 256;
+const MAX_SYMBOL_WINDOWS = 200;
+const MAX_SCAN_INSNS_PER_FUNC = 600;
 
 function bytesToHexAscii(slice: Uint8Array): { hexPreview: string; asciiPreview: string } {
   const hexParts: string[] = [];
@@ -42,10 +50,121 @@ function bytesToHexAscii(slice: Uint8Array): { hexPreview: string; asciiPreview:
 }
 
 /**
- * Extract lightweight metadata for .rodata/.data sections and bounded byte windows
- * (up to 256 bytes each) around global data symbols.
+ * Fast raw ARM64 decoder for ADRP+ADD, ADR, and PC-relative LDR literal targets
+ * inside Tier 1 Go functions so stripped binaries still yield bounded byte windows
+ * for referenced .rodata/.data addresses.
  */
-export function extractGoStaticData(elf: ParsedElfFile): GoStaticDataSummary {
+function scanTier1DataRefs(
+  elf: ParsedElfFile,
+  tier1Symbols: UnifiedSymbol[],
+): Map<number, Set<string>> {
+  const refs = new Map<number, Set<string>>();
+  const { bytes, view, programHeaders, sections, header } = elf;
+  const le = header.littleEndian;
+
+  const record = (vaddr: number, fnName: string) => {
+    if (vaddr <= 0) return;
+    const sec = findSectionByVaddr(vaddr, sections);
+    if (!sec || !TARGET_DATA_SECTIONS.has(sec.name)) return;
+    let set = refs.get(vaddr);
+    if (!set) {
+      if (refs.size >= 4000) return;
+      set = new Set();
+      refs.set(vaddr, set);
+    }
+    if (set.size < 8) set.add(fnName);
+  };
+
+  for (const sym of tier1Symbols) {
+    if (sym.size < 4 || sym.address <= 0 || sym.address % 4 !== 0) continue;
+    const fileOff = vaddrToOffset(sym.address, programHeaders, sections);
+    if (fileOff === null || fileOff < 0 || fileOff + 4 > bytes.length) continue;
+
+    const insnCount = Math.min(
+      Math.floor(sym.size / 4),
+      MAX_SCAN_INSNS_PER_FUNC,
+      Math.floor((bytes.length - fileOff) / 4),
+    );
+    const adrpPage = new Float64Array(32).fill(-1);
+    const adrpIdx = new Int32Array(32).fill(-1);
+
+    for (let i = 0; i < insnCount; i++) {
+      const insn = view.getUint32(fileOff + i * 4, le) >>> 0;
+      const pc = sym.address + i * 4;
+
+      // ADRP Xd, #imm (op=1, [28:24]=10000)
+      if ((insn & 0x9f000000) === 0x90000000) {
+        const rd = insn & 0x1f;
+        const immlo = (insn >>> 29) & 0x3;
+        const immhi = (insn >>> 5) & 0x7ffff;
+        let imm = (immhi << 2) | immlo;
+        if (imm & 0x100000) imm -= 0x200000;
+        const page = Math.floor(pc / 4096) * 4096 + imm * 4096;
+        if (rd < 31 && page > 0) {
+          adrpPage[rd] = page;
+          adrpIdx[rd] = i;
+        }
+        continue;
+      }
+
+      // ADR Xd, #imm (op=0, [28:24]=10000)
+      if ((insn & 0x9f000000) === 0x10000000) {
+        const immlo = (insn >>> 29) & 0x3;
+        const immhi = (insn >>> 5) & 0x7ffff;
+        let imm = (immhi << 2) | immlo;
+        if (imm & 0x100000) imm -= 0x200000;
+        const target = pc + imm;
+        if (target > 0) record(target, sym.fullName);
+        continue;
+      }
+
+      // ADD (immediate, 64-bit): [31:22]=1001000100
+      if ((insn & 0xffc00000) === 0x91000000) {
+        const rd = insn & 0x1f;
+        const rn = (insn >>> 5) & 0x1f;
+        const shift = (insn >>> 22) & 0x1;
+        const imm12 = (insn >>> 10) & 0xfff;
+        if (rn < 31 && adrpPage[rn] >= 0 && i - adrpIdx[rn] <= 12) {
+          const target = adrpPage[rn] + (imm12 << (shift ? 12 : 0));
+          record(target, sym.fullName);
+        }
+        if (rd < 31 && rd !== rn) {
+          adrpPage[rd] = -1;
+        }
+        continue;
+      }
+
+      // LDR (literal, 64-bit or 32-bit): [30:24]=011000? / 0011000?
+      if ((insn & 0xbf000000) === 0x18000000) {
+        let imm19 = (insn >>> 5) & 0x7ffff;
+        if (imm19 & 0x40000) imm19 -= 0x80000;
+        const target = pc + imm19 * 4;
+        if (target > 0) record(target, sym.fullName);
+        continue;
+      }
+
+      // Clear ADRP tracking on branch calls
+      if ((insn & 0xfc000000) === 0x94000000 || (insn & 0xfffffc1f) === 0xd63f0000) {
+        adrpPage.fill(-1);
+      }
+    }
+  }
+
+  return refs;
+}
+
+/**
+ * Extract lightweight metadata for .rodata/.data sections and bounded byte windows
+ * (up to 256 bytes each, clamped to section bounds) for:
+ *  - global data symbols referenced by Tier 1 functions (via ADRP+ADD / ADR / LDR)
+ *  - STT_OBJECT global symbols from .symtab/.dynsym when present
+ */
+export function extractGoStaticData(
+  elf: ParsedElfFile,
+  symbols?: UnifiedSymbol[],
+  mainPath = '',
+  modules: GoModuleDep[] = [],
+): GoStaticDataSummary {
   const sections: GoDataSectionInfo[] = elf.sections
     .filter((s) => TARGET_DATA_SECTIONS.has(s.name) && s.size > 0)
     .map((s) => ({
@@ -60,10 +179,18 @@ export function extractGoStaticData(elf: ParsedElfFile): GoStaticDataSummary {
     return {
       sections: [],
       symbols: [],
+      symbolWindows: [],
+      note: 'Tidak ada section .rodata/.data yang ditemukan pada ELF.',
       warning: 'Tidak ada section .rodata/.data yang ditemukan pada ELF.',
     };
   }
 
+  const tier1Syms = (symbols ?? []).filter(
+    (s) => s.source === 'gopclntab' && classifyGoPackageTier(s.pkgName, mainPath, modules) === 1,
+  );
+  const tier1Refs = scanTier1DataRefs(elf, tier1Syms);
+
+  // Also collect named STT_OBJECT symbols if present (non-stripped binaries)
   const dyns = parseElfSymTable(elf, SHT_DYNSYM, 'dynsym', undefined, {
     includeAllTypes: true,
   });
@@ -71,62 +198,121 @@ export function extractGoStaticData(elf: ParsedElfFile): GoStaticDataSummary {
     includeAllTypes: true,
   });
 
-  const seen = new Set<number>();
-  const candidates = [...syms, ...dyns].filter((s) => {
-    if (s.address <= 0 || seen.has(s.address)) return false;
-    // STT_OBJECT = 1
-    if (s.elfType !== 1) return false;
+  const nameByAddr = new Map<number, { name: string; size: number }>();
+  const objCandidates: Array<{ address: number; name: string; size: number }> = [];
+  const seenObj = new Set<number>();
+
+  for (const s of [...syms, ...dyns]) {
+    if (s.address <= 0 || s.elfType !== 1) continue;
     const sec = findSectionByVaddr(s.address, elf.sections);
-    if (!sec || !TARGET_DATA_SECTIONS.has(sec.name)) return false;
-    seen.add(s.address);
-    return true;
-  });
-
-  // Prioritize interesting protocol/crypto globals first
-  candidates.sort((a, b) => {
-    const ai = INTERESTING_GLOBAL_RE.test(a.fullName) ? 1 : 0;
-    const bi = INTERESTING_GLOBAL_RE.test(b.fullName) ? 1 : 0;
-    if (ai !== bi) return bi - ai;
-    return a.address - b.address;
-  });
-
-  const symbols: GoGlobalDataWindow[] = [];
-  for (const sym of candidates) {
-    if (symbols.length >= MAX_EXPORTED_SYMBOLS) break;
-    const sec = findSectionByVaddr(sym.address, elf.sections);
-    if (!sec) continue;
-    const rawSize = Math.max(0, sym.endAddress - sym.address);
-    const windowSize = rawSize > 0 ? Math.min(rawSize, MAX_WINDOW_BYTES) : 64;
-    const off = vaddrToOffset(sym.address, elf.programHeaders, elf.sections);
-
-    if (off === null || off < 0 || off >= elf.bytes.length || sec.name === '.bss' || sec.name === '.noptrbss') {
-      symbols.push({
-        name: sym.fullName,
-        vaddr: sym.address,
-        size: rawSize,
-        section: sec.name,
-        windowSize: 0,
-        truncated: rawSize > MAX_WINDOW_BYTES,
-        hexPreview: '(nobits / tidak ada byte file)',
-        asciiPreview: '',
-      });
-      continue;
+    if (!sec || !TARGET_DATA_SECTIONS.has(sec.name)) continue;
+    const sz = Math.max(0, s.endAddress - s.address);
+    if (!nameByAddr.has(s.address)) {
+      nameByAddr.set(s.address, { name: s.fullName, size: sz });
     }
-
-    const end = Math.min(elf.bytes.length, off + windowSize);
-    const slice = elf.bytes.subarray(off, end);
-    const { hexPreview, asciiPreview } = bytesToHexAscii(slice);
-    symbols.push({
-      name: sym.fullName,
-      vaddr: sym.address,
-      size: rawSize,
-      section: sec.name,
-      windowSize: slice.length,
-      truncated: rawSize > slice.length,
-      hexPreview,
-      asciiPreview,
-    });
+    if (!seenObj.has(s.address)) {
+      seenObj.add(s.address);
+      objCandidates.push({ address: s.address, name: s.fullName, size: sz });
+    }
   }
 
-  return { sections, symbols };
+  // Merge Tier 1 references + named STT_OBJECT symbols
+  const buildWindow = (
+    vaddr: number,
+    name: string,
+    declaredSize: number,
+    refBy?: string[],
+  ): GoGlobalDataWindow | null => {
+    const sec = findSectionByVaddr(vaddr, elf.sections);
+    if (!sec) return null;
+    const secEndVa = sec.addr + sec.size;
+    const maxSecBytes = Math.max(0, secEndVa - vaddr);
+    const desired = declaredSize > 0 ? Math.min(declaredSize, MAX_WINDOW_BYTES) : MAX_WINDOW_BYTES;
+    const clampedLen = Math.min(desired, maxSecBytes, MAX_WINDOW_BYTES);
+    const off = vaddrToOffset(vaddr, elf.programHeaders, elf.sections);
+
+    if (
+      off === null ||
+      off < 0 ||
+      off >= elf.bytes.length ||
+      !DUMPABLE_SECTIONS.has(sec.name)
+    ) {
+      return {
+        name,
+        vaddr,
+        size: declaredSize || clampedLen,
+        section: sec.name,
+        windowSize: 0,
+        truncated: declaredSize > MAX_WINDOW_BYTES,
+        hexPreview: '(nobits / tidak ada byte file)',
+        asciiPreview: '',
+        ...(refBy && refBy.length > 0 ? { referencedBy: refBy } : {}),
+      };
+    }
+
+    const end = Math.min(elf.bytes.length, off + clampedLen);
+    const slice = elf.bytes.subarray(off, end);
+    const { hexPreview, asciiPreview } = bytesToHexAscii(slice);
+    return {
+      name,
+      vaddr,
+      size: declaredSize || slice.length,
+      section: sec.name,
+      windowSize: slice.length,
+      truncated: declaredSize > slice.length || maxSecBytes > slice.length,
+      hexPreview,
+      asciiPreview,
+      ...(refBy && refBy.length > 0 ? { referencedBy: refBy } : {}),
+    };
+  };
+
+  // Prioritize:
+  //  1) Tier 1 refs that have named symbols matching crypto/protocol keywords
+  //  2) Tier 1 refs in dumpable sections (.rodata/.data/.data.rel.ro/.noptrdata) sorted by ref count
+  //  3) Remaining STT_OBJECT globals
+  const rankedTier1 = Array.from(tier1Refs.entries()).sort((a, b) => {
+    const sa = findSectionByVaddr(a[0], elf.sections)?.name ?? '';
+    const sb = findSectionByVaddr(b[0], elf.sections)?.name ?? '';
+    const da = DUMPABLE_SECTIONS.has(sa) ? 1 : 0;
+    const db = DUMPABLE_SECTIONS.has(sb) ? 1 : 0;
+    if (da !== db) return db - da;
+    if (b[1].size !== a[1].size) return b[1].size - a[1].size;
+    return a[0] - b[0];
+  });
+
+  const symbolWindows: GoGlobalDataWindow[] = [];
+  const usedAddrs = new Set<number>();
+
+  for (const [addr, refSet] of rankedTier1) {
+    if (symbolWindows.length >= MAX_SYMBOL_WINDOWS) break;
+    const meta = nameByAddr.get(addr);
+    const label = meta?.name || `data_${addr.toString(16)}`;
+    const w = buildWindow(addr, label, meta?.size ?? 0, Array.from(refSet));
+    if (w) {
+      symbolWindows.push(w);
+      usedAddrs.add(addr);
+    }
+  }
+
+  for (const obj of objCandidates) {
+    if (symbolWindows.length >= MAX_SYMBOL_WINDOWS) break;
+    if (usedAddrs.has(obj.address)) continue;
+    const w = buildWindow(obj.address, obj.name, obj.size);
+    if (w) {
+      symbolWindows.push(w);
+      usedAddrs.add(obj.address);
+    }
+  }
+
+  const note =
+    symbolWindows.length > 0
+      ? `${symbolWindows.length} window byte terbatas (maks ${MAX_WINDOW_BYTES}B/simbol, di-clamp ke batas section) dari referensi fungsi Tier 1 dan simbol global.`
+      : 'Tidak ada simbol global atau referensi data Tier 1 yang terdeteksi di section .rodata/.data.';
+
+  return {
+    sections,
+    symbols: symbolWindows,
+    symbolWindows,
+    note,
+  };
 }

@@ -16,7 +16,7 @@ import {
   type TabBarItem,
 } from '../../core/ui/components';
 import { triggerDownloadBlob } from '../../core/zip/writer';
-import type { GoActiveFileState, GoAnalysisSummary, GoStructType, GoTab } from '../types';
+import type { GoActiveFileState, GoAnalysisSummary, GoDisasmTierStats, GoStructType, GoTab } from '../types';
 import { extractGoConstants64 } from '../disasm/goConstants';
 import { renderGoStructDetailView, renderGoTypesListView } from './typesView';
 import { generateGoExportZip } from '../export/goZip';
@@ -24,7 +24,9 @@ import {
   DEFAULT_MAX_INSNS_PER_FUNC,
   DEFAULT_MAX_PRIORITY_FUNCS,
   DEFAULT_MAX_PRIORITY_INSNS,
-  selectPriorityGoFunctions,
+  DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
+  MAX_TIER1_SAFE_INSNS,
+  selectTieredGoFunctions,
 } from '../export/goDisasmPriority';
 import {
   buildGoModeBadge,
@@ -184,12 +186,22 @@ export class GoApp {
       );
     }
     if (this.activeTab === 'log') {
-      return renderLogView(
+      const optNotes = this.file.summary.optionalNotes ?? [];
+      const optHtml =
+        optNotes.length > 0
+          ? `<section class="section" style="margin-top:12px">
+              <div class="section-heading">Informasi Opsional (${optNotes.length})</div>
+              <div class="card card-pad-sm">
+                <ul class="alert-list">${optNotes.map((n) => `<li class="muted tiny">${escapeHtml(n)}</li>`).join('')}</ul>
+              </div>
+            </section>`
+          : '';
+      return `${renderLogView(
         this.symbolizeInput,
         this.symbolizeHits,
         this.symbolizeSearched,
         'pc=0x00401a2c\nmain.handleRequest+0x44 (0x00402104)\n0x00450f10',
-      );
+      )}${optHtml}`;
     }
     return renderGoExportView(this.file, isBusy, progressText, progressPct);
   }
@@ -656,56 +668,171 @@ export class GoApp {
   }
 
   private async handleExportGoZip(): Promise<void> {
-    this.host.setBusy(true, 'Memilih fungsi prioritas Go…', 10);
+    this.host.setBusy(true, 'Menyusun urutan tier prioritas Go…', 8);
     try {
-      const selection = selectPriorityGoFunctions(
+      const sel = selectTieredGoFunctions(
         this.file.summary,
         this.file.disasmCache.keys(),
         DEFAULT_MAX_PRIORITY_FUNCS,
       );
 
-      this.host.updateProgress(
-        `Disassembly prioritas Go (${selection.addresses.length} fungsi)…`,
-        20,
+      const allResults: import('../../core/types/elf').DisasmFunctionResult[] = [];
+      const allStringsXref: import('../../core/types/elf').StringXref[] = [];
+      const extraWarnings: string[] = [];
+      if (sel.warning) extraWarnings.push(sel.warning);
+
+      // Tier 1: MUST complete in full; expand instruction budget if needed
+      const tier1Budget = Math.min(
+        MAX_TIER1_SAFE_INSNS,
+        Math.max(
+          DEFAULT_MAX_PRIORITY_INSNS,
+          sel.tier1.length * DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
+        ),
       );
-      const res = await this.host.sendWorker({
-        type: 'DISASM_BATCH',
-        mode: 'go',
-        requestId: this.host.nextReqId(),
-        fileId: this.file.fileId,
-        addresses: selection.addresses,
-        maxInstructionsPerFunc: DEFAULT_MAX_INSNS_PER_FUNC,
-        maxTotalInstructions: DEFAULT_MAX_PRIORITY_INSNS,
-      });
+      let tier1Insns = 0;
+      let tier1Disassembled = 0;
 
-      if (res.type === 'DISASM_BATCH_DONE') {
-        // Store priority disassembly results in cache so UI can reuse them
-        let totalInsns = 0;
-        for (const fn of res.results) {
-          this.file.disasmCache.set(fn.symbolAddress, fn);
-          totalInsns += fn.insnCount;
-        }
-        const extraWarnings: string[] = [];
-        if (selection.warning) extraWarnings.push(selection.warning);
-        if (
-          res.results.length < selection.addresses.length &&
-          totalInsns >= DEFAULT_MAX_PRIORITY_INSNS - 64
-        ) {
-          extraWarnings.push(
-            `Auto-disasm prioritas Go mencapai batas instruksi ${DEFAULT_MAX_PRIORITY_INSNS} (${res.results.length}/${selection.addresses.length} fungsi selesai).`,
-          );
-        }
-
-        this.host.updateProgress('Mengompresi goZip…', 95);
-        const blob = await generateGoExportZip(
-          this.file.summary,
-          res.results,
-          res.allStringsXref,
-          extraWarnings,
+      if (sel.tier1.length > 0) {
+        this.host.updateProgress(
+          `Disassembly Tier 1 (${sel.tier1.length} fungsi aplikasi/protokol)…`,
+          18,
         );
-        const safeBase = this.file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
-        triggerDownloadBlob(blob, `${safeBase}_go_analysis.zip`);
+        const r1 = await this.host.sendWorker({
+          type: 'DISASM_BATCH',
+          mode: 'go',
+          requestId: this.host.nextReqId(),
+          fileId: this.file.fileId,
+          addresses: sel.tier1,
+          maxInstructionsPerFunc: DEFAULT_MAX_TIER1_INSNS_PER_FUNC,
+          maxTotalInstructions: tier1Budget,
+        });
+        if (r1.type === 'DISASM_BATCH_DONE') {
+          tier1Disassembled = r1.results.length;
+          for (const fn of r1.results) {
+            this.file.disasmCache.set(fn.symbolAddress, fn);
+            allResults.push(fn);
+            tier1Insns += fn.insnCount;
+          }
+          for (const sx of r1.allStringsXref) allStringsXref.push(sx);
+        }
       }
+
+      const effectiveTotalBudget = Math.max(DEFAULT_MAX_PRIORITY_INSNS, tier1Insns);
+      let remainingInsns = Math.max(0, effectiveTotalBudget - tier1Insns);
+      let tierHitLimit: string | null = null;
+      if (tier1Disassembled < sel.tier1Eligible) {
+        tierHitLimit = 'tier1_safe_cap';
+        extraWarnings.push(
+          `Batas aman instruksi ${MAX_TIER1_SAFE_INSNS} tercapai pada Tier 1 (${tier1Disassembled}/${sel.tier1Eligible} fungsi selesai).`,
+        );
+      } else if (tier1Insns > DEFAULT_MAX_PRIORITY_INSNS) {
+        tierHitLimit = 'tier1_budget_expanded';
+        extraWarnings.push(
+          `Anggaran instruksi diperluas dari ${DEFAULT_MAX_PRIORITY_INSNS} menjadi ${effectiveTotalBudget} agar seluruh Tier 1 (${tier1Disassembled}/${sel.tier1Eligible} fungsi) selesai.`,
+        );
+      }
+
+      // Tier 2: protocol stdlib (net, net/http, http2, crypto/*)
+      let tier2Insns = 0;
+      let tier2Disassembled = 0;
+      if (sel.tier2.length > 0 && remainingInsns > 64) {
+        this.host.updateProgress(
+          `Disassembly Tier 2 (${sel.tier2.length} fungsi stdlib protokol)…`,
+          55,
+        );
+        const r2 = await this.host.sendWorker({
+          type: 'DISASM_BATCH',
+          mode: 'go',
+          requestId: this.host.nextReqId(),
+          fileId: this.file.fileId,
+          addresses: sel.tier2,
+          maxInstructionsPerFunc: DEFAULT_MAX_INSNS_PER_FUNC,
+          maxTotalInstructions: remainingInsns,
+        });
+        if (r2.type === 'DISASM_BATCH_DONE') {
+          tier2Disassembled = r2.results.length;
+          for (const fn of r2.results) {
+            this.file.disasmCache.set(fn.symbolAddress, fn);
+            allResults.push(fn);
+            tier2Insns += fn.insnCount;
+          }
+          for (const sx of r2.allStringsXref) allStringsXref.push(sx);
+          remainingInsns = Math.max(0, remainingInsns - tier2Insns);
+          if (tier2Disassembled < sel.tier2Eligible && remainingInsns <= 64) {
+            tierHitLimit = 'tier2';
+          }
+        }
+      } else if (sel.tier2Eligible > 0 && remainingInsns <= 64 && !tierHitLimit) {
+        tierHitLimit = 'tier2';
+      }
+
+      // Tier 3: remaining functions (runtime, internal/*, sync/*, os/*, fmt, io)
+      let tier3Insns = 0;
+      let tier3Disassembled = 0;
+      if (sel.tier3.length > 0 && remainingInsns > 64) {
+        this.host.updateProgress(
+          `Disassembly Tier 3 (${sel.tier3.length} fungsi sisa)…`,
+          78,
+        );
+        const r3 = await this.host.sendWorker({
+          type: 'DISASM_BATCH',
+          mode: 'go',
+          requestId: this.host.nextReqId(),
+          fileId: this.file.fileId,
+          addresses: sel.tier3,
+          maxInstructionsPerFunc: DEFAULT_MAX_INSNS_PER_FUNC,
+          maxTotalInstructions: remainingInsns,
+        });
+        if (r3.type === 'DISASM_BATCH_DONE') {
+          tier3Disassembled = r3.results.length;
+          for (const fn of r3.results) {
+            this.file.disasmCache.set(fn.symbolAddress, fn);
+            allResults.push(fn);
+            tier3Insns += fn.insnCount;
+          }
+          for (const sx of r3.allStringsXref) allStringsXref.push(sx);
+          remainingInsns = Math.max(0, remainingInsns - tier3Insns);
+          if (tier3Disassembled < sel.tier3Eligible && remainingInsns <= 64) {
+            tierHitLimit = 'tier3';
+          }
+        }
+      } else if (sel.tier3Eligible > 0 && remainingInsns <= 64 && !tierHitLimit) {
+        tierHitLimit = 'tier3';
+      }
+
+      const tierStats: GoDisasmTierStats = {
+        tier1Eligible: sel.tier1Eligible,
+        tier1Disassembled,
+        tier1Truncated: Math.max(0, sel.tier1Eligible - tier1Disassembled),
+        tier1Insns,
+        tier2Eligible: sel.tier2Eligible,
+        tier2Disassembled,
+        tier2Truncated: Math.max(0, sel.tier2Eligible - tier2Disassembled),
+        tier2Insns,
+        tier3Eligible: sel.tier3Eligible,
+        tier3Disassembled,
+        tier3Truncated: Math.max(0, sel.tier3Eligible - tier3Disassembled),
+        tier3Insns,
+        totalBudgetInsns: effectiveTotalBudget,
+        tierHitLimit,
+      };
+
+      if (tierHitLimit === 'tier2' || tierHitLimit === 'tier3') {
+        extraWarnings.push(
+          `Anggaran instruksi ${effectiveTotalBudget} tercapai pada ${tierHitLimit} (Tier 1: ${tier1Disassembled}/${sel.tier1Eligible}, Tier 2: ${tier2Disassembled}/${sel.tier2Eligible}, Tier 3: ${tier3Disassembled}/${sel.tier3Eligible}).`,
+        );
+      }
+
+      this.host.updateProgress('Mengompresi goZip…', 95);
+      const blob = await generateGoExportZip(
+        this.file.summary,
+        allResults,
+        allStringsXref,
+        extraWarnings,
+        tierStats,
+      );
+      const safeBase = this.file.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      triggerDownloadBlob(blob, `${safeBase}_go_analysis.zip`);
     } catch (err) {
       this.host.setError(`Ekspor goZip gagal: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

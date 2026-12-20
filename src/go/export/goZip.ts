@@ -1,7 +1,13 @@
 import type { DisasmFunctionResult, StringXref, UnifiedSymbol } from '../../core/types/elf';
 import { formatHex } from '../../core/ui/format';
 import { ZipWriter, csvEscape } from '../../core/zip/writer';
-import type { GoAnalysisSummary, GoNonStructType, GoPackageGroup } from '../types';
+import type {
+  GoAnalysisSummary,
+  GoDisasmTierStats,
+  GoNonStructType,
+  GoPackageGroup,
+} from '../types';
+import { classifyGoPackageTier } from './goDisasmPriority';
 import { extractGoPriorityConstants } from '../disasm/goConstants';
 
 function sanitizePkgFileBase(pkgName: string): string {
@@ -400,16 +406,20 @@ function buildSignaturesJson(summary: GoAnalysisSummary) {
   }));
 }
 
-function buildConstantsJson(disasms: DisasmFunctionResult[]) {
+function buildConstantsJson(disasms: DisasmFunctionResult[], mainPath: string, modules: GoAnalysisSummary['buildInfo']['modules']) {
   const out: Record<
     string,
     Array<{ value: string; hex: string; pc: string; kind?: string; insn?: string }>
   > = {};
   let totalFuncsWithConsts = 0;
+  let tier1FuncsWithConsts = 0;
   for (const fn of disasms) {
     const consts = extractGoPriorityConstants(fn.instructions);
     if (consts.length > 0) {
       totalFuncsWithConsts++;
+      if (classifyGoPackageTier(fn.pkgName, mainPath, modules) === 1) {
+        tier1FuncsWithConsts++;
+      }
       out[fn.symbolName] = consts.map((c) => ({
         value: c.value,
         hex: c.hex,
@@ -419,7 +429,7 @@ function buildConstantsJson(disasms: DisasmFunctionResult[]) {
       }));
     }
   }
-  return { data: out, count: totalFuncsWithConsts };
+  return { data: out, count: totalFuncsWithConsts, tier1Count: tier1FuncsWithConsts };
 }
 
 function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name: string; content: string }> {
@@ -435,14 +445,19 @@ function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name
       (s) => `| \`${s.name}\` | \`${formatHex(s.vaddr)}\` | ${s.size} | \`${formatHex(s.offset)}\` | \`0x${s.flags.toString(16)}\` |`,
     ),
     '',
-    `## Simbol Global (window maks 256 byte per simbol, total ${sd.symbols.length})`,
+    `## symbolWindows — Data Statis Tier 1 / Global (window maks 256 byte, total ${sd.symbolWindows.length})`,
+    ...(sd.note ? ['', `_${sd.note}_`] : []),
     '',
   ];
 
-  for (const sym of sd.symbols) {
+  for (const sym of sd.symbolWindows) {
+    const refNote =
+      sym.referencedBy && sym.referencedBy.length > 0
+        ? ` · Direferensi: ${sym.referencedBy.map((r) => `\`${r}\``).join(', ')}`
+        : '';
     lines.push(
       `### \`${sym.name}\``,
-      `- VA: \`${formatHex(sym.vaddr)}\` · Section: \`${sym.section}\` · Size: ${sym.size}B · Window: ${sym.windowSize}B${sym.truncated ? ' (truncated)' : ''}`,
+      `- VA: \`${formatHex(sym.vaddr)}\` · Section: \`${sym.section}\` · Size: ${sym.size}B · Window: ${sym.windowSize}B${sym.truncated ? ' (truncated)' : ''}${refNote}`,
       '```text',
       sym.hexPreview,
       ...(sym.asciiPreview ? [`ASCII: ${sym.asciiPreview}`] : []),
@@ -531,18 +546,20 @@ export async function generateGoExportZip(
   disasms: DisasmFunctionResult[],
   stringsXref: StringXref[],
   extraWarnings: string[] = [],
+  tierStats?: GoDisasmTierStats,
 ): Promise<Blob> {
   const zip = new ZipWriter();
 
   const stringsXrefFull = buildStringsXrefJson(summary, stringsXref);
   const callGraphJson = buildCallGraphJson(summary);
   const packagesJson = buildPackagesJson(summary);
-  const constantsBuilt = buildConstantsJson(disasms);
+  const constantsBuilt = buildConstantsJson(disasms, summary.buildInfo.mainPath, summary.buildInfo.modules);
   const truncatedStringsCount = stringsXrefFull.filter((s) => s.truncated).length;
   const sigsWithParams = summary.goSignatures.filter((s) => s.params !== null && s.params.length > 0).length;
   const sigsWithReturns = summary.goSignatures.filter((s) => s.returns !== null && s.returns.length > 0).length;
   const sigsUnavailable = summary.goSignatures.filter((s) => s.params === null && s.returns === null).length;
-  const allWarnings = [...summary.warnings, ...extraWarnings];
+  const optionalNotes = summary.optionalNotes ?? [];
+  const allWarnings = [...summary.warnings, ...extraWarnings, ...optionalNotes];
 
   const report = {
     mode: 'go',
@@ -570,8 +587,12 @@ export async function generateGoExportZip(
       filesCount: p.files.length,
     })),
     warnings: allWarnings,
+    optionalNotes,
+    ...(tierStats ? { disasmTiers: tierStats } : {}),
     disassembledFunctions: disasms.length,
     constantsCount: constantsBuilt.count,
+    tier1ConstantsCount: constantsBuilt.tier1Count,
+    staticSymbolWindowsCount: summary.staticData.symbolWindows.length,
     stringsXrefCount: stringsXrefFull.length,
     truncatedStringsCount,
   };
@@ -627,11 +648,21 @@ export async function generateGoExportZip(
       signaturesWithReturns: sigsWithReturns,
       signaturesUnavailable: sigsUnavailable,
       constantsCount: constantsBuilt.count,
+      tier1ConstantsCount: constantsBuilt.tier1Count,
       stringsXref: stringsXrefFull.length,
       truncatedStringsCount,
       staticDataSections: summary.staticData.sections.length,
-      staticDataSymbols: summary.staticData.symbols.length,
+      staticDataSymbols: summary.staticData.symbolWindows.length,
+      staticSymbolWindows: summary.staticData.symbolWindows.length,
       disassembledFunctions: disasms.length,
+      ...(tierStats
+        ? {
+            tier1Disassembled: tierStats.tier1Disassembled,
+            tier1Eligible: tierStats.tier1Eligible,
+            tier2Disassembled: tierStats.tier2Disassembled,
+            tier3Disassembled: tierStats.tier3Disassembled,
+          }
+        : {}),
       warnings: allWarnings.length,
     },
     cgoJni: summary.cgoJni,
@@ -672,13 +703,13 @@ export async function generateGoExportZip(
     '',
     '## 2. Quick Findings',
     `- **Simbol / Paket**: ${summary.symbols.length} (${summary.dedupedDuplicates} duplikat di-dedupe) / ${summary.packages.length}`,
-    `- **Disassembled (prioritas)**: ${disasms.length} fungsi`,
+    `- **Disassembled (prioritas)**: ${disasms.length} fungsi${tierStats ? ` (Tier 1: ${tierStats.tier1Disassembled}/${tierStats.tier1Eligible}, Tier 2: ${tierStats.tier2Disassembled}/${tierStats.tier2Eligible}, Tier 3: ${tierStats.tier3Disassembled}/${tierStats.tier3Eligible})` : ''}`,
     `- **Call Graph**: ${summary.callGraph.nodeCount} nodes, ${summary.callGraph.edgeCount} edges`,
     `- **Types / Non-Struct / Itab**: ${summary.goTypes.structs.length} / ${summary.itabExtras.nonStructTypes.length} / ${summary.itabExtras.itabs.length}`,
     `- **Signatures**: ${summary.goSignatures.length} total (${sigsWithParams} params terisi, ${sigsUnavailable} unavailable)`,
-    `- **Constants**: ${constantsBuilt.count} fungsi`,
+    `- **Constants**: ${constantsBuilt.count} fungsi (${constantsBuilt.tier1Count} Tier 1)`,
     `- **Strings XREF**: ${stringsXrefFull.length} (${truncatedStringsCount} truncated > 4096B)`,
-    `- **Data Statis**: ${summary.staticData.sections.length} section, ${summary.staticData.symbols.length} simbol global`,
+    `- **Data Statis**: ${summary.staticData.sections.length} section, ${summary.staticData.symbolWindows.length} symbolWindows (window 256B)`,
     `- **Warnings**: ${allWarnings.length}`,
     '',
     '## 3. Cara Baca ZIP Ini (TOC)',

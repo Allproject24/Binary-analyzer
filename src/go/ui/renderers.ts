@@ -561,7 +561,7 @@ export function renderGoExportView(
               <span class="check-dot">✓</span>
               <div>
                 <div class="check-name mono">09_data_sections.md/.json &amp; strings_xref.json</div>
-                <div class="muted tiny">${summary.staticData.sections.length} section, ${summary.staticData.symbols.length} simbol global (window 256B), string batas 4096B</div>
+                <div class="muted tiny">${summary.staticData.sections.length} section, ${summary.staticData.symbolWindows.length} symbolWindows (window 256B), string batas 4096B</div>
               </div>
             </div>
             <div class="muted tiny"><strong>BESAR-RAW</strong></div>

@@ -85,10 +85,10 @@ export async function analyzeGoFile(
 
   onProgress('Mem-parse runtime types & signatures Go…', 82);
   const goTypes = parseGoRuntimeTypes(elf, merged.symbols, { goVersion: buildInfo.goVersion });
-  const sigResult = buildGoFuncSignatures(merged.symbols, goTypes.structs, elf, pclntab.meta);
+  const sigResult = buildGoFuncSignatures(merged.symbols, goTypes.structs, elf, pclntab.meta, goTypes);
   const goSignatures = sigResult.signatures;
   const cgoJni = detectGoCgoJni(elf);
-  const staticData = extractGoStaticData(elf);
+  const staticData = extractGoStaticData(elf, merged.symbols, buildInfo.mainPath, buildInfo.modules);
   const itabExtras = extractGoItabAndNonStructTypes(elf, goTypes);
 
   const xrefIdx = buildGoXrefAndCallGraph(
@@ -103,6 +103,9 @@ export async function analyzeGoFile(
     xrefByAddr.set(entry.addr, entry);
   }
 
+  const optionalNotes: string[] = [
+    ...(itabExtras.warning ? [`[Opsional] ${itabExtras.warning}`] : []),
+  ];
   const warnings = [
     ...elf.warnings,
     ...pclntab.warnings,
@@ -110,7 +113,6 @@ export async function analyzeGoFile(
     ...(goTypes.error ? [goTypes.error] : []),
     ...(sigResult.warning ? [sigResult.warning] : []),
     ...(staticData.warning ? [staticData.warning] : []),
-    ...(itabExtras.warning ? [itabExtras.warning] : []),
   ];
   const elapsedMs = Math.round(performance.now() - t0);
 
@@ -135,6 +137,7 @@ export async function analyzeGoFile(
     cgoJni,
     staticData,
     itabExtras,
+    optionalNotes,
     callGraph: xrefIdx.callGraph,
     stringXrefGroups: xrefIdx.stringXrefGroups,
     elapsedMs,

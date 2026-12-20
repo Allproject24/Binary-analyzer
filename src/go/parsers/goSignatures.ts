@@ -4,8 +4,252 @@ import type {
   GoFuncSignature,
   GoFuncSignatureParam,
   GoStructType,
+  GoTypesParseResult,
   GopclntabMeta,
 } from '../types';
+import { GoMemory, PF_R, buildPieRelocMap } from './goReloc';
+import { inspectType } from './goRuntimeLocate';
+
+const KIND_FUNC = 19;
+const KIND_ARRAY = 17;
+const KIND_CHAN = 18;
+const KIND_INTERFACE = 20;
+const KIND_MAP = 21;
+const KIND_PTR = 22;
+const KIND_SLICE = 23;
+const KIND_STRUCT = 25;
+const TFLAG_UNCOMMON = 1 << 0;
+const TFLAG_EXTRA_STAR = 1 << 1;
+
+const KIND_NAMES: Record<number, string> = {
+  1: 'bool',
+  2: 'int',
+  3: 'int8',
+  4: 'int16',
+  5: 'int32',
+  6: 'int64',
+  7: 'uint',
+  8: 'uint8',
+  9: 'uint16',
+  10: 'uint32',
+  11: 'uint64',
+  12: 'uintptr',
+  13: 'float32',
+  14: 'float64',
+  15: 'complex64',
+  16: 'complex128',
+  17: 'array',
+  18: 'chan',
+  19: 'func',
+  20: 'interface',
+  21: 'map',
+  22: 'ptr',
+  23: 'slice',
+  24: 'string',
+  25: 'struct',
+  26: 'unsafe.Pointer',
+};
+
+/**
+ * Fixed header size (bytes) of runtime._type subclasses on 64-bit Go 1.17–1.27+
+ * so we can locate an immediately-following uncommonType header.
+ */
+function fixedTypeHeaderSize(kind: number): number {
+  switch (kind) {
+    case KIND_STRUCT:
+      return 80;
+    case KIND_INTERFACE:
+      return 80;
+    case KIND_MAP:
+      return 88;
+    case KIND_ARRAY:
+      return 72;
+    case KIND_CHAN:
+    case KIND_FUNC:
+    case KIND_PTR:
+    case KIND_SLICE:
+      return 56;
+    default:
+      return 48;
+  }
+}
+
+function readShortTypeName(
+  mem: GoMemory,
+  typesBase: number,
+  etypes: number,
+  typeVa: number,
+): string | null {
+  if (typeVa < typesBase || typeVa >= etypes || !mem.isIn(typeVa, PF_R)) return null;
+  const insp = inspectType(mem, typesBase, typeVa, false);
+  if (insp.failure) return null;
+  if (insp.name) {
+    return (insp.tflag & TFLAG_EXTRA_STAR) !== 0 && insp.name.startsWith('*')
+      ? insp.name.slice(1)
+      : insp.name;
+  }
+  return KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`;
+}
+
+interface FuncTypeDecoded {
+  params: GoFuncSignatureParam[];
+  returns: Array<{ typ: string }>;
+  variadic: boolean;
+}
+
+/**
+ * Decode a Go 64-bit runtime.funcType at `funcTypeVa`:
+ *   +0..+47 : abi.Type
+ *   +48     : InCount  (uint16)
+ *   +50     : OutCount (uint16, bit 15 = variadic)
+ *   +52     : padding  (4 bytes)
+ *   +56     : [InCount + OutCountReal] *abi.Type (or followed by uncommonType if TFLAG_UNCOMMON)
+ */
+function decodeFuncType(
+  mem: GoMemory,
+  typesBase: number,
+  etypes: number,
+  funcTypeVa: number,
+): FuncTypeDecoded | null {
+  if (funcTypeVa < typesBase || funcTypeVa >= etypes || !mem.isIn(funcTypeVa, PF_R)) {
+    return null;
+  }
+  const insp = inspectType(mem, typesBase, funcTypeVa, false);
+  if (insp.failure || insp.kind !== KIND_FUNC) return null;
+
+  const inCount = mem.u16(funcTypeVa + 48);
+  const outCountRaw = mem.u16(funcTypeVa + 50);
+  if (inCount === null || outCountRaw === null) return null;
+
+  const variadic = (outCountRaw & 0x8000) !== 0;
+  const outCount = outCountRaw & 0x7fff;
+  if (inCount > 32 || outCount > 32) return null;
+
+  // On 64-bit Go, pointer array starts after funcType (56 bytes),
+  // shifted by +16 if uncommonType is present (abi.UncommonType is 16 bytes).
+  const hasUncommon = (insp.tflag & TFLAG_UNCOMMON) !== 0;
+  const arrStart = funcTypeVa + 56 + (hasUncommon ? 16 : 0);
+  const total = inCount + outCount;
+  if (total > 0 && !mem.isIn(arrStart, PF_R)) return null;
+
+  const params: GoFuncSignatureParam[] = [];
+  const returns: Array<{ typ: string }> = [];
+
+  for (let i = 0; i < total; i++) {
+    const elemPtr = mem.ptr(arrStart + i * 8);
+    if (elemPtr === null || elemPtr <= 0) return null;
+    const tName = readShortTypeName(mem, typesBase, etypes, elemPtr);
+    if (!tName) return null;
+    if (i < inCount) {
+      const isVarArg = variadic && i === inCount - 1;
+      params.push({
+        name: `arg${i}`,
+        typ: isVarArg ? `...${tName.replace(/^\[\]/, '')}` : tName,
+      });
+    } else {
+      returns.push({ typ: tName });
+    }
+  }
+
+  return { params, returns, variadic };
+}
+
+/**
+ * Walk typelinks -> uncommonType -> method[] tables to map concrete function
+ * entry addresses (`textStart + method.tfn` / `textStart + method.ifn`) directly
+ * to their exact runtime.funcType signature (params + returns).
+ */
+function buildMethodFuncTypeMap(
+  elf: ParsedElfFile | undefined,
+  meta: GopclntabMeta | undefined,
+  goTypes: GoTypesParseResult | undefined,
+): Map<number, FuncTypeDecoded> {
+  const result = new Map<number, FuncTypeDecoded>();
+  const diag = goTypes?.diagnostics;
+  if (
+    !elf ||
+    !meta ||
+    !meta.found ||
+    meta.textStart <= 0 ||
+    !diag ||
+    !diag.typesVaddr ||
+    !diag.etypesVaddr ||
+    !diag.typelinksVaddr ||
+    diag.typelinkEntries <= 0
+  ) {
+    return result;
+  }
+
+  const reloc = buildPieRelocMap(elf);
+  const mem = new GoMemory(elf, reloc.map);
+  const typesBase = diag.typesVaddr;
+  const etypes = diag.etypesVaddr;
+  const tlVa = diag.typelinksVaddr;
+  const tlCount = Math.min(diag.typelinkEntries, 50_000);
+  const textStart = meta.textStart;
+
+  if (!mem.isIn(tlVa, PF_R)) return result;
+
+  const seenType = new Set<number>();
+
+  for (let i = 0; i < tlCount; i++) {
+    const rel = mem.i32(tlVa + i * 4);
+    if (rel === null) continue;
+    const typeVa = typesBase + rel;
+    if (typeVa < typesBase || typeVa >= etypes || seenType.has(typeVa)) continue;
+    seenType.add(typeVa);
+
+    const insp = inspectType(mem, typesBase, typeVa, false);
+    if (insp.failure || (insp.tflag & TFLAG_UNCOMMON) === 0) continue;
+
+    // Locate uncommonType immediately after the fixed type header
+    const uVa = typeVa + fixedTypeHeaderSize(insp.kind);
+    if (!mem.isIn(uVa, PF_R)) continue;
+
+    const mcount = mem.u16(uVa + 4);
+    const moff = mem.u32(uVa + 8);
+    if (mcount === null || moff === null || mcount === 0 || mcount > 512) continue;
+
+    const methodsVa = uVa + moff;
+    if (!mem.isIn(methodsVa, PF_R)) continue;
+
+    const recvName =
+      insp.name && (insp.tflag & TFLAG_EXTRA_STAR) !== 0 && insp.name.startsWith('*')
+        ? insp.name.slice(1)
+        : insp.name || KIND_NAMES[insp.kind] || `type_${rel.toString(16)}`;
+
+    for (let m = 0; m < mcount; m++) {
+      // abi.Method is 16 bytes: name(i32) + mtyp(i32) + ifn(i32) + tfn(i32)
+      const entVa = methodsVa + m * 16;
+      const mtypOff = mem.i32(entVa + 4);
+      const ifnOff = mem.i32(entVa + 8);
+      const tfnOff = mem.i32(entVa + 12);
+      if (mtypOff === null || mtypOff <= 0) continue;
+
+      const mtypVa = typesBase + mtypOff;
+      const decoded = decodeFuncType(mem, typesBase, etypes, mtypVa);
+      if (!decoded) continue;
+
+      // Prepend receiver for full method signature
+      const fullDecoded: FuncTypeDecoded = {
+        params: [{ name: 'recv', typ: recvName }, ...decoded.params],
+        returns: decoded.returns,
+        variadic: decoded.variadic,
+      };
+
+      if (ifnOff !== null && ifnOff > 0) {
+        const ifnAddr = textStart + ifnOff;
+        if (!result.has(ifnAddr)) result.set(ifnAddr, fullDecoded);
+      }
+      if (tfnOff !== null && tfnOff > 0) {
+        const tfnAddr = textStart + tfnOff;
+        if (!result.has(tfnAddr)) result.set(tfnAddr, fullDecoded);
+      }
+    }
+  }
+
+  return result;
+}
 
 /**
  * Read _func.args (argsSize in bytes) from .gopclntab for Go 1.18–1.27+ binaries.
@@ -53,8 +297,6 @@ function extractArgsSizeFromGopclntab(
     if (funcAbs < pclnAbs || funcAbs + 12 > end) continue;
 
     const rawArgs = elf.view.getInt32(funcAbs + 8, le);
-    // Validate argsSize: Go uses -0x80000000 (_ArgsSizeUnknown) when unknown,
-    // and valid argument frame sizes are non-negative multiples up to 64 KiB.
     if (rawArgs >= 0 && rawArgs <= 65536) {
       const addr = textStart + entryOff;
       if (addr > 0) {
@@ -68,21 +310,22 @@ function extractArgsSizeFromGopclntab(
 
 /**
  * Extract Go function signatures using:
- *  1. _func.args (argsSize) from .gopclntab (Go 1.18–1.27+)
- *  2. Method receiver types matched against recovered runtime structs
- *  3. Related package-local struct links
+ *  1. Exact uncommonType -> method -> funcType decoding (params + returns)
+ *  2. _func.args (argsSize) from .gopclntab (Go 1.18–1.27+)
+ *  3. Method receiver types matched against recovered runtime structs
  *
- * When neither parameters nor return types can be recovered, emit `null` with an
- * explicit `reason` instead of empty arrays so consumers do not misread unknown
- * signatures as zero-argument void functions.
+ * When returns or params cannot be recovered from binary metadata, emit `null`
+ * with an explicit `reason` instead of an ambiguous empty array.
  */
 export function buildGoFuncSignatures(
   symbols: UnifiedSymbol[],
   structs: GoStructType[],
   elf?: ParsedElfFile,
   gopclntab?: GopclntabMeta,
+  goTypes?: GoTypesParseResult,
 ): { signatures: GoFuncSignature[]; warning?: string } {
   const { argsByAddr, warning } = extractArgsSizeFromGopclntab(elf, gopclntab);
+  const methodTypeByAddr = buildMethodFuncTypeMap(elf, gopclntab, goTypes);
 
   const structByFull = new Map<string, GoStructType>();
   const structByShort = new Map<string, GoStructType[]>();
@@ -103,15 +346,34 @@ export function buildGoFuncSignatures(
   for (const sym of symbols) {
     if (sym.source !== 'gopclntab') continue;
 
-    const params: GoFuncSignatureParam[] = [];
-    const returns: Array<{ typ: string }> = [];
+    const argsSize = argsByAddr.has(sym.address) ? argsByAddr.get(sym.address)! : null;
     const related = new Set<string>();
     const sources: string[] = [];
 
-    const argsSize = argsByAddr.has(sym.address) ? argsByAddr.get(sym.address)! : null;
     if (argsSize !== null) sources.push('_func.args');
 
-    // Match receiver pattern: (*TypeName).Method or TypeName.Method
+    // 1. Exact method signature from uncommonType -> funcType (includes BOTH params & returns)
+    const exactMethod = methodTypeByAddr.get(sym.address);
+    if (exactMethod) {
+      sources.push('funcType');
+      const recvTyp = exactMethod.params[0]?.typ.replace(/^\*/, '');
+      if (recvTyp && structByFull.has(recvTyp)) related.add(recvTyp);
+      out.push({
+        func: sym.fullName,
+        pkg: sym.pkgName,
+        addr: sym.address,
+        argsSize,
+        params: exactMethod.params,
+        returns: exactMethod.returns,
+        relatedTypes: Array.from(related),
+        source: sources.join('+'),
+        reason: exactMethod.returns.length === 0 ? 'void (0 return dari funcType)' : undefined,
+      });
+      continue;
+    }
+
+    // 2. Fallback: receiver pattern from symbol name
+    const params: GoFuncSignatureParam[] = [];
     const recvMatch = /^\(\*?([^)]+)\)\./.exec(sym.funcName);
     if (recvMatch) {
       const recvName = recvMatch[1];
@@ -136,34 +398,29 @@ export function buildGoFuncSignatures(
       }
     }
 
-    // If _func.args confirms zero stack/arg frame bytes and no receiver, record 0-arg confidence.
-    // Otherwise mark unknown params/returns as null with explicit reason.
     const hasReceiverOrParams = params.length > 0;
     const confirmedZeroArgs = argsSize === 0 && !hasReceiverOrParams;
 
     let finalParams: GoFuncSignatureParam[] | null;
-    let finalReturns: Array<{ typ: string }> | null;
+    let finalReturns: Array<{ typ: string }> | null = null;
     let reason: string | undefined;
 
     if (hasReceiverOrParams) {
       finalParams = params;
-      finalReturns = returns.length > 0 ? returns : null;
-      if (!finalReturns) {
-        reason = 'tipe return tidak tersedia dari metadata stripped';
-      }
+      finalReturns = null;
+      reason = 'returns tidak tersedia';
     } else if (confirmedZeroArgs) {
       finalParams = [];
       finalReturns = null;
-      reason = 'tipe return tidak tersedia (argsSize=0 dari _func)';
+      reason = 'returns tidak tersedia (argsSize=0 dari _func)';
     } else if (argsSize !== null && argsSize > 0) {
-      // We know arg bytes exist (>0) but exact parameter names/types are stripped
       const wordCount = Math.ceil(argsSize / 8);
       finalParams = Array.from({ length: Math.min(wordCount, 8) }, (_, idx) => ({
         name: `arg${idx}`,
         typ: 'unknown(8B)',
       }));
       finalReturns = null;
-      reason = `tipe parameter/return tidak lengkap (argsSize=${argsSize}B dari _func)`;
+      reason = `returns tidak tersedia (argsSize=${argsSize}B dari _func)`;
     } else {
       finalParams = null;
       finalReturns = null;
