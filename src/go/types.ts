@@ -105,6 +105,26 @@ export interface GoModuledataCandidateDiag {
   rejections: string[];
 }
 
+export interface GoTypeEnumStats {
+  typelinksPtr: number;
+  typelinksLen: number;
+  typelinksCap: number;
+  typelinkProcessed: number;
+  typelinkValid: number;
+  typelinkStructKind: number;
+  typelinkFailures: Record<string, number>;
+  traversalVisited: number;
+  traversalValid: number;
+  traversalStructKinds: number;
+  traversalStructs: number;
+  traversalTruncated: boolean;
+  traversalFailures: Record<string, number>;
+  linearScanned: number;
+  linearCandidates: number;
+  linearStructKinds: number;
+  linearStructs: number;
+}
+
 export interface GoTypesDiagnostics {
   pcHeaderFound: boolean;
   pcHeaderVaddr: number;
@@ -128,6 +148,7 @@ export interface GoTypesDiagnostics {
   fieldsRejected: number;
   recoveryMethod: string;
   lastRejection: string;
+  typeStats?: GoTypeEnumStats;
   steps: string[];
 }
 

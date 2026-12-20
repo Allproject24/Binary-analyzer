@@ -2,6 +2,7 @@ import type { ParsedElfFile } from '../../core/elf';
 import type {
   GoStructField,
   GoStructType,
+  GoTypeEnumStats,
   GoTypesDiagnostics,
   GoTypesParseResult,
 } from '../types';
@@ -9,8 +10,10 @@ import { GoMemory, PF_R, buildPieRelocMap } from './goReloc';
 import {
   detectGoVersion,
   findModuledata,
+  inspectType,
   readAbiName,
   scanPcHeaders,
+  validateAllTypelinks,
   type PcHeaderInfo,
 } from './goRuntimeLocate';
 
@@ -54,10 +57,10 @@ const KIND_NAMES: Record<number, string> = {
   26: 'unsafe.Pointer',
 };
 
-const MAX_STRUCTS = 10_000;
+const MAX_STRUCTS = 20_000;
 const MAX_FIELDS_PER_STRUCT = 1024;
-const MAX_VISITED_TYPES = 600_000;
-const MAX_TYPE_SIZE = 64 * 1024 * 1024;
+const MAX_VISITED_TYPES = 100_000;
+const MAX_LINEAR_SPAN = 64 * 1024 * 1024;
 
 const hx = (n: number): string => `0x${n.toString(16)}`;
 
@@ -65,6 +68,10 @@ interface TypeCtx {
   mem: GoMemory;
   types: number;
   etypes: number;
+  headers: Map<number, TypeHdr | null>;
+  failures: Record<string, number>;
+  validTypes: number;
+  structKinds: number;
   fieldsRejected: number;
   lastRejection: string;
 }
@@ -73,35 +80,45 @@ interface TypeHdr {
   size: number;
   kind: number;
   tflag: number;
+  typeOff: number;
   name: string;
 }
 
-/** Baca pointer dan terima hanya bila menunjuk ke rentang [types, etypes). */
+/** Baca pointer dan terima hanya bila menunjuk ke segmen readable. */
 function childPtr(ctx: TypeCtx, va: number): number {
   const v = ctx.mem.ptr(va);
-  return v !== null && v >= ctx.types && v < ctx.etypes ? v : 0;
+  return v !== null && v > 0 && ctx.mem.isIn(v, PF_R) ? v : 0;
 }
 
+/** Baca dan validasi header _type (dengan cache); kegagalan dihitung per kategori. */
 function readTypeHeader(ctx: TypeCtx, va: number): TypeHdr | null {
-  if (va < ctx.types || va >= ctx.etypes) return null;
-  const { mem } = ctx;
-  const size = mem.rawU64(va);
-  const tflag = mem.u8(va + 20);
-  const kindByte = mem.u8(va + 23);
-  const nameOff = mem.i32(va + 40);
-  if (size === null || tflag === null || kindByte === null || nameOff === null) return null;
-  const kind = kindByte & 0x1f;
-  if (kind === 0 || kind > 26 || size > MAX_TYPE_SIZE) return null;
+  const cached = ctx.headers.get(va);
+  if (cached !== undefined) return cached;
 
-  let name = KIND_NAMES[kind] ?? `kind_${kind}`;
-  if (nameOff > 0 && ctx.types + nameOff < ctx.etypes) {
-    const dec = readAbiName(mem, ctx.types + nameOff);
-    if (dec && dec.name) {
-      name =
-        (tflag & TFLAG_EXTRA_STAR) !== 0 && dec.name.startsWith('*') ? dec.name.slice(1) : dec.name;
-    }
+  const insp = inspectType(ctx.mem, ctx.types, va, false);
+  if (insp.failure) {
+    ctx.failures[insp.failure.category] = (ctx.failures[insp.failure.category] ?? 0) + 1;
+    ctx.headers.set(va, null);
+    return null;
   }
-  return { size, kind, tflag, name };
+  let name = KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`;
+  if (insp.name) {
+    name =
+      (insp.tflag & TFLAG_EXTRA_STAR) !== 0 && insp.name.startsWith('*')
+        ? insp.name.slice(1)
+        : insp.name;
+  }
+  const hdr: TypeHdr = {
+    size: insp.size,
+    kind: insp.kind,
+    tflag: insp.tflag,
+    typeOff: insp.typeOff,
+    name,
+  };
+  ctx.validTypes++;
+  if (insp.kind === KIND_STRUCT) ctx.structKinds++;
+  ctx.headers.set(va, hdr);
+  return hdr;
 }
 
 /** VA struct bila tipe adalah struct, atau pointer/slice/array/map-value dari struct. */
@@ -145,7 +162,7 @@ function parseStructType(ctx: TypeCtx, va: number, hdr: TypeHdr): GoStructType |
   }
 
   let pkgPath = '';
-  if (pkgPathPtr !== null && pkgPathPtr >= ctx.types && pkgPathPtr < ctx.etypes) {
+  if (pkgPathPtr !== null && pkgPathPtr > 0 && mem.isIn(pkgPathPtr, PF_R)) {
     const pDec = readAbiName(mem, pkgPathPtr);
     if (pDec) pkgPath = pDec.name;
   }
@@ -172,9 +189,9 @@ function parseStructType(ctx: TypeCtx, va: number, hdr: TypeHdr): GoStructType |
         ctx.lastRejection = `struct ${hdr.name}: field #${i} tidak terbaca`;
         continue;
       }
-      if (namePtr < ctx.types || namePtr >= ctx.etypes) {
+      if (namePtr <= 0 || !mem.isIn(namePtr, PF_R)) {
         ctx.fieldsRejected++;
-        ctx.lastRejection = `struct ${hdr.name}: nama field #${i} (${hx(namePtr)}) di luar rentang types/etypes`;
+        ctx.lastRejection = `struct ${hdr.name}: nama field #${i} (${hx(namePtr)}) di luar segmen readable`;
         continue;
       }
       const nameDec = readAbiName(mem, namePtr);
@@ -191,7 +208,7 @@ function parseStructType(ctx: TypeCtx, va: number, hdr: TypeHdr): GoStructType |
           ? Math.floor(rawOffset / 2)
           : rawOffset;
 
-      const typVa = typPtr >= ctx.types && typPtr < ctx.etypes ? typPtr : 0;
+      const typVa = typPtr > 0 && mem.isIn(typPtr, PF_R) ? typPtr : 0;
       const typHdr = typVa > 0 ? readTypeHeader(ctx, typVa) : null;
       const structRef = typVa > 0 ? resolveStructRef(ctx, typVa) : 0;
       fields.push({
@@ -217,72 +234,153 @@ function parseStructType(ctx: TypeCtx, va: number, hdr: TypeHdr): GoStructType |
   };
 }
 
+interface EnumResult {
+  structs: GoStructType[];
+  stats: Pick<
+    GoTypeEnumStats,
+    | 'traversalVisited'
+    | 'traversalValid'
+    | 'traversalStructKinds'
+    | 'traversalStructs'
+    | 'traversalTruncated'
+    | 'traversalFailures'
+    | 'linearScanned'
+    | 'linearCandidates'
+    | 'linearStructKinds'
+    | 'linearStructs'
+  >;
+}
+
 /**
- * Telusuri graf tipe mulai dari entri typelinks (BFS): ptr/slice/array/chan/map/func dan
- * field struct diikuti sehingga struct bernama yang hanya dirujuk lewat *T atau []T ikut ditemukan.
+ * Enumerasi struct dalam dua fase pada satu graf tipe:
+ *   1. Penelusuran dari seluruh entri typelinks. Referensi yang diikuti: PtrToThis, ptr, slice, array,
+ *      chan, map, parameter/hasil func, dan field struct (tipe tanpa nama seperti *T ditelusuri
+ *      hingga struct bernama).
+ *   2. Pemindaian linear [types, etypes) untuk descriptor _type yang tidak terjangkau typelinks
+ *      (typelinks hanya memuat tipe tanpa nama, sehingga struct bernama bisa terlewat).
+ * Deduplikasi berdasarkan alamat _type dan nama; traversal dibatasi MAX_VISITED_TYPES.
  */
-function recoverStructs(
-  ctx: TypeCtx,
-  typelinkOffsets: ReadonlyArray<number>,
-): { structs: GoStructType[]; visited: number } {
+function enumerateStructs(ctx: TypeCtx, typelinkOffsets: ReadonlyArray<number>): EnumResult {
   const visited = new Set<number>();
   const queue: number[] = [];
+  let head = 0;
+  let truncated = false;
+  const byName = new Map<string, GoStructType>();
+  const aliasByVa = new Map<number, number>();
+
   const enqueue = (va: number): void => {
-    if (va <= 0 || va < ctx.types || va >= ctx.etypes) return;
-    if (visited.has(va) || visited.size >= MAX_VISITED_TYPES) return;
+    if (va <= 0 || visited.has(va)) return;
+    if (visited.size >= MAX_VISITED_TYPES) {
+      truncated = true;
+      return;
+    }
     visited.add(va);
     queue.push(va);
   };
 
+  const drain = (): void => {
+    while (head < queue.length) {
+      const va = queue[head++];
+      const hdr = readTypeHeader(ctx, va);
+      if (!hdr) continue;
+      if (hdr.typeOff > 0) enqueue(ctx.types + hdr.typeOff);
+
+      switch (hdr.kind) {
+        case KIND_PTR:
+        case KIND_SLICE:
+        case KIND_CHAN:
+          enqueue(childPtr(ctx, va + 48));
+          break;
+        case KIND_ARRAY:
+        case KIND_MAP:
+          enqueue(childPtr(ctx, va + 48));
+          enqueue(childPtr(ctx, va + 56));
+          break;
+        case KIND_FUNC: {
+          const inCount = ctx.mem.u16(va + 48) ?? 0;
+          const outCount = (ctx.mem.u16(va + 50) ?? 0) & 0x7fff;
+          const start = va + 56 + ((hdr.tflag & TFLAG_UNCOMMON) !== 0 ? 16 : 0);
+          const total = Math.min(inCount + outCount, 64);
+          for (let i = 0; i < total; i++) enqueue(childPtr(ctx, start + i * 8));
+          break;
+        }
+        case KIND_STRUCT: {
+          if (byName.size >= MAX_STRUCTS) break;
+          const st = parseStructType(ctx, va, hdr);
+          if (!st) break;
+          const existing = byName.get(st.fullName);
+          if (existing) {
+            aliasByVa.set(va, existing.typeOffset);
+          } else {
+            byName.set(st.fullName, st);
+          }
+          const fieldsArr = ctx.mem.ptr(va + 56);
+          const fieldsLen = ctx.mem.rawU64(va + 64) ?? 0;
+          if (fieldsArr !== null && fieldsLen > 0 && fieldsLen <= MAX_FIELDS_PER_STRUCT) {
+            for (let i = 0; i < fieldsLen; i++) enqueue(childPtr(ctx, fieldsArr + i * 24 + 8));
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  };
+
+  // Fase 1: typelinks
   for (const rel of typelinkOffsets) {
     if (rel > 0) enqueue(ctx.types + rel);
   }
+  drain();
+  const traversalStructs = byName.size;
+  const traversalVisited = visited.size;
+  const traversalValid = ctx.validTypes;
+  const traversalStructKinds = ctx.structKinds;
+  const traversalFailures = { ...ctx.failures };
 
-  const byName = new Map<string, GoStructType>();
+  // Fase 2: pemindaian linear
+  let scanned = 0;
+  let candidates = 0;
+  let structCandidates = 0;
+  const lo = Math.ceil(ctx.types / 8) * 8;
+  const hi = Math.min(ctx.etypes - 48, lo + MAX_LINEAR_SPAN);
+  for (let va = lo; va <= hi; va += 8) {
+    scanned++;
+    const kindByte = ctx.mem.u8(va + 23);
+    if (kindByte === null) continue;
+    const kind = kindByte & 0x1f;
+    if (kind === 0 || kind > 26) continue;
+    const insp = inspectType(ctx.mem, ctx.types, va, true);
+    if (insp.failure) continue;
+    candidates++;
+    if (insp.kind === KIND_STRUCT) structCandidates++;
+    enqueue(va);
+  }
+  drain();
 
-  for (let qi = 0; qi < queue.length; qi++) {
-    const va = queue[qi];
-    const hdr = readTypeHeader(ctx, va);
-    if (!hdr) continue;
-
-    switch (hdr.kind) {
-      case KIND_PTR:
-      case KIND_SLICE:
-      case KIND_CHAN:
-        enqueue(childPtr(ctx, va + 48));
-        break;
-      case KIND_ARRAY:
-      case KIND_MAP:
-        enqueue(childPtr(ctx, va + 48));
-        enqueue(childPtr(ctx, va + 56));
-        break;
-      case KIND_FUNC: {
-        const inCount = ctx.mem.u16(va + 48) ?? 0;
-        const outCount = (ctx.mem.u16(va + 50) ?? 0) & 0x7fff;
-        const start = va + 56 + ((hdr.tflag & TFLAG_UNCOMMON) !== 0 ? 16 : 0);
-        const total = Math.min(inCount + outCount, 64);
-        for (let i = 0; i < total; i++) enqueue(childPtr(ctx, start + i * 8));
-        break;
-      }
-      case KIND_STRUCT: {
-        if (byName.size >= MAX_STRUCTS) break;
-        const st = parseStructType(ctx, va, hdr);
-        if (!st) break;
-        if (!byName.has(st.fullName)) byName.set(st.fullName, st);
-        const fieldsArr = ctx.mem.ptr(va + 56);
-        const fieldsLen = ctx.mem.rawU64(va + 64) ?? 0;
-        if (fieldsArr !== null && fieldsLen > 0 && fieldsLen <= MAX_FIELDS_PER_STRUCT) {
-          for (let i = 0; i < fieldsLen; i++) enqueue(childPtr(ctx, fieldsArr + i * 24 + 8));
-        }
-        break;
-      }
-      default:
-        break;
+  for (const st of byName.values()) {
+    for (const f of st.fields) {
+      const canon = aliasByVa.get(f.typOffset);
+      if (canon !== undefined) f.typOffset = canon;
     }
   }
 
   const structs = Array.from(byName.values()).sort((a, b) => a.fullName.localeCompare(b.fullName));
-  return { structs, visited: visited.size };
+  return {
+    structs,
+    stats: {
+      traversalVisited,
+      traversalValid,
+      traversalStructKinds,
+      traversalStructs,
+      traversalTruncated: truncated,
+      traversalFailures,
+      linearScanned: scanned,
+      linearCandidates: candidates,
+      linearStructKinds: structCandidates,
+      linearStructs: structs.length - traversalStructs,
+    },
+  };
 }
 
 function newDiagnostics(): GoTypesDiagnostics {
@@ -435,6 +533,10 @@ export function parseGoRuntimeTypes(
     let typesVa = 0;
     let etypesVa = 0;
     let typelinkOffsets: number[] = [];
+    let typelinkStats: ReturnType<typeof validateAllTypelinks> | null = null;
+    let typelinksPtr = 0;
+    let typelinksLen = 0;
+    let typelinksCap = 0;
 
     if (mdScan.found) {
       const md = mdScan.found;
@@ -452,10 +554,16 @@ export function parseGoRuntimeTypes(
         diag.pcHeaderFound = true;
         diag.pcHeaderVaddr = md.pcHeaderVa;
       }
+      typelinkStats = md.typelinkStats;
+      typelinksPtr = md.typelinksVa;
+      typelinksLen = md.typelinksLen;
+      typelinksCap = md.typelinksCap;
       diag.steps.push(
-        `Moduledata: ${mdScan.candidatesChecked} kandidat diperiksa; dipilih ${hx(md.va)} (${md.layout}), ` +
-          `types=${hx(md.types)}, etypes=${hx(md.etypes)}, typelinks=${md.typelinkOffsets.length} entri ` +
-          `(${md.typelinkValid}/${md.typelinkSampled} sampel valid).`,
+        `Moduledata terpilih: ${hx(md.va)} (${md.layout}); ${mdScan.candidatesChecked} kandidat diperiksa.`,
+      );
+      diag.steps.push(
+        `types=${hx(md.types)}, etypes=${hx(md.etypes)}, typelinks.ptr=${hx(md.typelinksVa)}, ` +
+          `typelinks.len=${md.typelinksLen}, typelinks.cap=${md.typelinksCap}.`,
       );
     } else {
       diag.steps.push(
@@ -493,20 +601,59 @@ export function parseGoRuntimeTypes(
     }
 
     // 5. Struktur tipe
+    if (!typelinkStats) {
+      typelinkStats = validateAllTypelinks(mem, typesVa, etypesVa, typelinkOffsets);
+      typelinksLen = typelinkOffsets.length;
+      typelinksCap = typelinkOffsets.length;
+    }
     const ctx: TypeCtx = {
       mem,
       types: typesVa,
       etypes: etypesVa,
+      headers: new Map(),
+      failures: {},
+      validTypes: 0,
+      structKinds: 0,
       fieldsRejected: 0,
       lastRejection: '',
     };
-    const { structs, visited } = recoverStructs(ctx, typelinkOffsets);
-    diag.typesVisited = visited;
+    const { structs, stats: enumStats } = enumerateStructs(ctx, typelinkOffsets);
+    const typeStats: GoTypeEnumStats = {
+      typelinksPtr,
+      typelinksLen,
+      typelinksCap,
+      typelinkProcessed: typelinkStats.total,
+      typelinkValid: typelinkStats.valid,
+      typelinkStructKind: typelinkStats.structKind,
+      typelinkFailures: typelinkStats.failures,
+      ...enumStats,
+    };
+    diag.typeStats = typeStats;
+    diag.typesVisited = typeStats.traversalVisited;
     diag.structsRecovered = structs.length;
     diag.fieldsRejected = ctx.fieldsRejected;
     if (ctx.lastRejection) diag.lastRejection = ctx.lastRejection;
+
+    const fmtFailures = (rec: Record<string, number>): string => {
+      const entries = Object.entries(rec).sort((a, b) => b[1] - a[1]);
+      return entries.length > 0 ? entries.map(([k, v]) => `${k}: ${v}`).join(', ') : 'tidak ada';
+    };
     diag.steps.push(
-      `Struktur tipe: ${visited} tipe ditelusuri, ${structs.length} struct dipulihkan, ${ctx.fieldsRejected} field tidak valid dilewati.`,
+      `Typelinks: ${typeStats.typelinkProcessed} entri diproses, ${typeStats.typelinkValid} _type valid, ` +
+        `${typeStats.typelinkStructKind} berkind struct; gagal validasi per alasan: ${fmtFailures(typeStats.typelinkFailures)}.`,
+    );
+    diag.steps.push(
+      `Penelusuran dari typelinks: ${typeStats.traversalVisited} tipe dikunjungi, ${typeStats.traversalValid} _type valid ` +
+        `(${typeStats.traversalStructKinds} berkind struct), ${typeStats.traversalStructs} struct ditemukan; ` +
+        `gagal validasi per alasan: ${fmtFailures(typeStats.traversalFailures)}` +
+        `${typeStats.traversalTruncated ? '; traversal dipotong pada batas ' + MAX_VISITED_TYPES + ' tipe' : ''}.`,
+    );
+    diag.steps.push(
+      `Pemindaian linear [types, etypes): ${typeStats.linearScanned} posisi dipindai, ${typeStats.linearCandidates} kandidat _type ` +
+        `(${typeStats.linearStructKinds} berkind struct), ${typeStats.linearStructs} struct tambahan ditemukan.`,
+    );
+    diag.steps.push(
+      `Hasil: ${structs.length} struct dipulihkan, ${ctx.fieldsRejected} field tidak valid dilewati.`,
     );
 
     if (structs.length === 0) {
@@ -517,10 +664,19 @@ export function parseGoRuntimeTypes(
       );
     }
 
+    let sparseWarning: string | undefined;
+    if (structs.length < 10) {
+      sparseWarning =
+        `Hanya ${structs.length} struct yang dipulihkan. Kemungkinan penyebab: slice typelinks terlalu kecil atau salah, ` +
+        `atau validasi _type terlalu ketat. Statistik: typelinks ${typeStats.typelinkProcessed} entri ` +
+        `(${typeStats.typelinkValid} valid, ${typeStats.typelinkStructKind} berkind struct), ` +
+        `${typeStats.traversalVisited} tipe ditelusuri, ${typeStats.linearCandidates} kandidat dari pemindaian linear.`;
+    }
     return {
       found: true,
       structs,
       typelinkCount: typelinkOffsets.length,
+      ...(sparseWarning ? { warning: sparseWarning } : {}),
       diagnostics: diag,
     };
   } catch (err) {

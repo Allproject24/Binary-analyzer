@@ -86,8 +86,23 @@ export function renderGoTypesListView(
       ? `<p class="muted tiny center-state">Menampilkan 200 dari ${formatNumber(filtered.length)} struct. Gunakan pencarian atau filter paket.</p>`
       : '';
 
+  const diagSteps = goTypes.diagnostics?.steps ?? [];
+  const diagHtml =
+    diagSteps.length > 0
+      ? `<section class="section">
+          <div class="section-heading">Diagnostik Pemulihan Tipe</div>
+          <div class="card card-pad-sm">
+            <ul class="alert-list muted tiny">${diagSteps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ul>
+          </div>
+        </section>`
+      : '';
+  const sparseHtml = goTypes.warning
+    ? `<div class="alert alert-warn"><div class="alert-title">Catatan diagnostik</div>${escapeHtml(goTypes.warning)}</div>`
+    : '';
+
   return `
     <div class="view-enter stack-12">
+      ${sparseHtml}
       <div class="sticky-controls">
         ${renderSearchInput({
           id: 'type-search-input',
@@ -106,6 +121,7 @@ export function renderGoTypesListView(
         ${listHtml || '<div class="center-state">Tidak ada struct yang cocok.</div>'}
       </div>
       ${moreNote}
+      ${diagHtml}
     </div>
   `;
 }

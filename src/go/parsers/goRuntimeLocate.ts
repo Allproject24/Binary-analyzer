@@ -94,45 +94,146 @@ export function readAbiName(mem: GoMemory, va: number): AbiName | null {
 
 /* ------------------------------------------------------------------ validasi _type */
 
+export interface TypeCheckFailure {
+  /** range | alignment | kind | size | ptrdata | nameOff | typeOff | name */
+  category: string;
+  detail: string;
+}
+
+export interface TypeInspection {
+  failure: TypeCheckFailure | null;
+  size: number;
+  ptrdata: number;
+  kind: number;
+  tflag: number;
+  nameOff: number;
+  typeOff: number;
+  name: string;
+}
+
+function failedInspection(category: string, detail: string): TypeInspection {
+  return {
+    failure: { category, detail },
+    size: 0,
+    ptrdata: 0,
+    kind: 0,
+    tflag: 0,
+    nameOff: 0,
+    typeOff: 0,
+    name: '',
+  };
+}
+
+const VALID_ALIGNS = new Set([1, 2, 4, 8]);
+
 /**
- * Validasi header abi.Type di types+rel: kind, size, ptrdata, nameOff, typeOff, nama printable.
- * Mengembalikan alasan penolakan, atau null bila valid.
+ * Periksa header abi.Type pada alamat `va`. Offset nama dan tipe dihitung dari `types`
+ * dan hanya disyaratkan berada di segmen readable (bukan jendela sempit types..etypes).
+ * Dengan `strictAlign`, Align_ dan FieldAlign_ juga harus berupa 1, 2, 4, atau 8.
  */
-export function checkTypeDescriptor(
+export function inspectType(
+  mem: GoMemory,
+  types: number,
+  va: number,
+  strictAlign: boolean,
+): TypeInspection {
+  const at = `0x${va.toString(16)}`;
+  if (va % 8 !== 0) return failedInspection('alignment', `alamat _type ${at} tidak 8-byte aligned`);
+  if (!mem.isIn(va, PF_R)) return failedInspection('range', `alamat _type ${at} di luar segmen readable`);
+  const size = mem.rawU64(va);
+  const ptrdata = mem.rawU64(va + 8);
+  const tflag = mem.u8(va + 20);
+  const align = mem.u8(va + 21);
+  const fieldAlign = mem.u8(va + 22);
+  const kindByte = mem.u8(va + 23);
+  const nameOff = mem.i32(va + 40);
+  const typeOff = mem.i32(va + 44);
+  if (
+    size === null ||
+    ptrdata === null ||
+    tflag === null ||
+    align === null ||
+    fieldAlign === null ||
+    kindByte === null ||
+    nameOff === null ||
+    typeOff === null
+  ) {
+    return failedInspection('range', `header _type tidak terbaca pada ${at}`);
+  }
+  const kind = kindByte & 0x1f;
+  if (kind === 0 || kind > 26) return failedInspection('kind', `kind ${kind} pada ${at}`);
+  if (strictAlign && (!VALID_ALIGNS.has(align) || !VALID_ALIGNS.has(fieldAlign))) {
+    return failedInspection('alignment', `Align_=${align}, FieldAlign_=${fieldAlign} pada ${at}`);
+  }
+  if (size > 0x40000000) return failedInspection('size', `size ${size} pada ${at}`);
+  if (ptrdata > size) return failedInspection('ptrdata', `ptrdata ${ptrdata} > size ${size} pada ${at}`);
+  if (nameOff <= 0 || !mem.isIn(types + nameOff, PF_R)) {
+    return failedInspection('nameOff', `nameOff ${nameOff} pada ${at}`);
+  }
+  if (typeOff < 0 || (typeOff > 0 && !mem.isIn(types + typeOff, PF_R))) {
+    return failedInspection('typeOff', `typeOff ${typeOff} pada ${at}`);
+  }
+  const nm = readAbiName(mem, types + nameOff);
+  if (!nm || nm.name.length === 0) {
+    return failedInspection('name', `nama tidak terbaca atau tidak printable pada ${at}`);
+  }
+  return { failure: null, size, ptrdata, kind, tflag, nameOff, typeOff, name: nm.name };
+}
+
+/** Validasi satu entri typelinks (int32 relatif terhadap types): harus berada di [types, etypes). */
+export function classifyTypelinkEntry(
   mem: GoMemory,
   types: number,
   etypes: number,
   rel: number,
-): string | null {
+): TypeCheckFailure | null {
   if (rel <= 0 || types + rel >= etypes) {
-    return `offset typelink ${rel} di luar rentang types/etypes`;
+    return { category: 'range', detail: `offset typelink ${rel} di luar [types, etypes)` };
   }
-  const va = types + rel;
-  if (va % 8 !== 0) return `alamat _type 0x${va.toString(16)} tidak 8-byte aligned`;
-  const size = mem.rawU64(va);
-  const ptrdata = mem.rawU64(va + 8);
-  const tflag = mem.u8(va + 20);
-  const kindByte = mem.u8(va + 23);
-  const nameOff = mem.i32(va + 40);
-  const typeOff = mem.i32(va + 44);
-  if (size === null || ptrdata === null || tflag === null || kindByte === null) {
-    return `header _type tidak terbaca pada 0x${va.toString(16)}`;
+  return inspectType(mem, types, types + rel, false).failure;
+}
+
+export interface TypelinkStats {
+  total: number;
+  valid: number;
+  structKind: number;
+  failures: Record<string, number>;
+  examples: Record<string, string>;
+}
+
+/** Validasi seluruh entri typelinks dan hitung per kategori kegagalan. */
+export function validateAllTypelinks(
+  mem: GoMemory,
+  types: number,
+  etypes: number,
+  offsets: ReadonlyArray<number>,
+): TypelinkStats {
+  const stats: TypelinkStats = {
+    total: offsets.length,
+    valid: 0,
+    structKind: 0,
+    failures: {},
+    examples: {},
+  };
+  for (const rel of offsets) {
+    let failure: TypeCheckFailure | null;
+    let kind = 0;
+    if (rel <= 0 || types + rel >= etypes) {
+      failure = { category: 'range', detail: `offset typelink ${rel} di luar [types, etypes)` };
+    } else {
+      const insp = inspectType(mem, types, types + rel, false);
+      failure = insp.failure;
+      kind = insp.kind;
+    }
+    if (failure === null) {
+      stats.valid++;
+      if (kind === 25) stats.structKind++;
+    } else {
+      stats.failures[failure.category] = (stats.failures[failure.category] ?? 0) + 1;
+      stats.examples[failure.category] = failure.detail;
+    }
   }
-  const kind = kindByte & 0x1f;
-  if (kind === 0 || kind > 26) return `kind ${kind} tidak valid pada 0x${va.toString(16)}`;
-  if (size > 0x40000000) return `size ${size} tidak wajar pada 0x${va.toString(16)}`;
-  if (ptrdata > size) return `ptrdata ${ptrdata} melebihi size ${size} pada 0x${va.toString(16)}`;
-  if (nameOff === null || nameOff <= 0 || types + nameOff >= etypes) {
-    return `nameOff ${nameOff} di luar rentang types/etypes pada 0x${va.toString(16)}`;
-  }
-  if (typeOff === null || typeOff < 0 || (typeOff > 0 && types + typeOff >= etypes)) {
-    return `typeOff ${typeOff} di luar rentang types/etypes pada 0x${va.toString(16)}`;
-  }
-  const nm = readAbiName(mem, types + nameOff);
-  if (!nm || nm.name.length === 0) {
-    return `nama tipe tidak terbaca atau tidak printable pada 0x${(types + nameOff).toString(16)}`;
-  }
-  return null;
+  return stats;
 }
 
 /* ------------------------------------------------------------------ pcHeader */
@@ -380,9 +481,12 @@ export interface ModuleDataInfo {
   types: number;
   etypes: number;
   typelinksVa: number;
+  typelinksLen: number;
+  typelinksCap: number;
   typelinkOffsets: number[];
   typelinkSampled: number;
   typelinkValid: number;
+  typelinkStats: TypelinkStats;
   score: number;
 }
 
@@ -450,6 +554,14 @@ interface SliceCandidate {
   offset: number;
   ptr: number;
   len: number;
+  cap: number;
+}
+
+interface ChosenTypelinks {
+  pair: TypesPair;
+  slice: SliceCandidate;
+  stats: TypelinkStats;
+  offsets: number[];
 }
 
 interface SampleCheck {
@@ -475,10 +587,8 @@ function sampleTypelinks(
     let reason: string | null;
     if (rel === null) {
       reason = 'entri typelinks tidak terbaca';
-    } else if (rel <= 0 || types + rel >= etypes) {
-      reason = `entri typelinks ${rel} di luar [types, etypes)`;
     } else {
-      reason = checkTypeDescriptor(mem, types, etypes, rel);
+      reason = classifyTypelinkEntry(mem, types, etypes, rel)?.detail ?? null;
     }
     if (reason === null) valid++;
     else lastReason = reason;
@@ -578,44 +688,64 @@ function analyzeCandidate(
       continue;
     }
     diag.sliceSizeOk++;
-    slices.push({ offset: slots[i].off, ptr, len });
+    slices.push({ offset: slots[i].off, ptr, len, cap });
   }
 
-  // Tahap 3: validasi _type pada sampel
-  const tryPairs = (list: TypesPair[]): { pair: TypesPair; slice: SliceCandidate; check: SampleCheck } | null => {
-    let best: { pair: TypesPair; slice: SliceCandidate; check: SampleCheck } | null = null;
-    const okSlices = new Set<number>();
+  // Tahap 3: validasi sampel, lalu validasi seluruh entri pada kombinasi yang lolos
+  const offsetsCache = new Map<number, number[] | null>();
+  const loadOffsets = (slice: SliceCandidate): number[] | null => {
+    const cached = offsetsCache.get(slice.offset);
+    if (cached !== undefined) return cached;
+    const fo = mem.offsetOf(slice.ptr, slice.len * 4);
+    let arr: number[] | null = null;
+    if (fo !== null) {
+      arr = new Array(slice.len);
+      for (let i = 0; i < slice.len; i++) arr[i] = mem.view.getInt32(fo + i * 4, mem.le);
+    }
+    offsetsCache.set(slice.offset, arr);
+    return arr;
+  };
+
+  let fullBudget = 64;
+  const okSlices = new Set<number>();
+  const tryPairs = (list: TypesPair[], relaxed: boolean): ChosenTypelinks | null => {
+    let best: ChosenTypelinks | null = null;
     for (const pair of list) {
       for (const slice of slices) {
+        if (fullBudget <= 0) return best;
         const check = sampleTypelinks(mem, slice, pair.types, pair.etypes);
         const need = check.sampled < 8 ? check.sampled : Math.ceil(check.sampled * 0.85);
-        if (check.valid < need) {
+        if (relaxed ? check.valid === 0 : check.valid < need) {
           reasons.add(
             'sampel typelinks tidak valid terhadap pasangan types/etypes',
             check.lastReason,
           );
           continue;
         }
+        const offsets = loadOffsets(slice);
+        if (!offsets) continue;
+        fullBudget--;
+        const stats = validateAllTypelinks(mem, pair.types, pair.etypes, offsets);
         okSlices.add(slice.offset);
-        const ratio = check.valid / check.sampled;
-        const bestRatio = best ? best.check.valid / best.check.sampled : -1;
-        if (!best || ratio > bestRatio || (ratio === bestRatio && slice.len > best.slice.len)) {
-          best = { pair, slice, check };
+        if (
+          !best ||
+          stats.valid > best.stats.valid ||
+          (stats.valid === best.stats.valid && slice.len > best.slice.len)
+        ) {
+          best = { pair, slice, stats, offsets };
         }
       }
     }
-    diag.sliceTypeOk += okSlices.size;
     return best;
   };
 
-  let chosen = slices.length > 0 ? tryPairs(pairs) : null;
-
-  if (!chosen && slices.length > 0) {
-    // Cadangan: types dari slot tunggal, etypes = akhir segmen yang memuatnya.
-    const synthetic: TypesPair[] = [];
+  let syntheticList: TypesPair[] | null = null;
+  const buildSynthetic = (): TypesPair[] => {
+    if (syntheticList) return syntheticList;
+    const out: TypesPair[] = [];
     const seenTypes = new Set<number>();
     for (const sl of slots) {
-      if (synthetic.length >= MAX_TYPES_PAIRS) break;
+      if (out.length >= MAX_TYPES_PAIRS) break;
       const a = sl.ptr;
       if (a === null || a % 8 !== 0 || seenTypes.has(a)) continue;
       const seg = mem.segmentAt(a);
@@ -623,11 +753,24 @@ function analyzeCandidate(
       const end = seg.vaddr + seg.filesz;
       if (end - a < MIN_TYPES_SPAN) continue;
       seenTypes.add(a);
-      synthetic.push({ offset: sl.off, types: a, etypes: end, synthetic: true });
+      out.push({ offset: sl.off, types: a, etypes: end, synthetic: true });
     }
-    diag.syntheticPairs = synthetic.length;
-    chosen = tryPairs(synthetic);
+    syntheticList = out;
+    diag.syntheticPairs = out.length;
+    return out;
+  };
+
+  let chosen: ChosenTypelinks | null = slices.length > 0 ? tryPairs(pairs, false) : null;
+  if (!chosen && slices.length > 0) chosen = tryPairs(buildSynthetic(), false);
+
+  // Bila hasil terlalu kecil, coba kandidat slice lain dan pilih yang memuat paling banyak _type valid.
+  if (slices.length > 1 && (!chosen || chosen.stats.valid < 50)) {
+    fullBudget = 128;
+    const allPairs = pairs.length > 0 ? pairs : buildSynthetic();
+    const alt = tryPairs(allPairs, true);
+    if (alt && (!chosen || alt.stats.valid > chosen.stats.valid)) chosen = alt;
   }
+  diag.sliceTypeOk = okSlices.size;
 
   if (pairs.length === 0 && diag.syntheticPairs === 0) {
     reasons.add('tidak ada pasangan types/etypes yang valid pada jendela pemindaian');
@@ -635,21 +778,17 @@ function analyzeCandidate(
   if (slices.length === 0) {
     reasons.add('tidak ada slice header yang lolos batas ukuran');
   }
+  if (chosen && chosen.stats.valid === 0) {
+    reasons.add('tidak ada entri typelinks yang lolos validasi _type penuh');
+    chosen = null;
+  }
 
   if (!chosen) {
     diag.rejections = reasons.toLines();
     return { info: null, diag };
   }
 
-  const { pair, slice, check } = chosen;
-  const fileOff = mem.offsetOf(slice.ptr, slice.len * 4);
-  if (fileOff === null) {
-    reasons.add('data typelinks melewati batas segmen');
-    diag.rejections = reasons.toLines();
-    return { info: null, diag };
-  }
-  const offsets: number[] = new Array(slice.len);
-  for (let i = 0; i < slice.len; i++) offsets[i] = mem.view.getInt32(fileOff + i * 4, mem.le);
+  const { pair, slice, stats, offsets } = chosen;
 
   // Skor tambahan (tidak wajib): text/etext executable dan kecocokan slice pclntab.
   let score = 3;
@@ -679,7 +818,7 @@ function analyzeCandidate(
     }
     if (pc.hasTextStart && text > 0 && pc.textStart === text) score++;
   }
-  if (check.valid === check.sampled) score++;
+  if (stats.valid === stats.total) score++;
 
   const known = KNOWN_LAYOUTS.find((l) => l.types === pair.offset && l.typelinks === slice.offset);
   const layout = known
@@ -698,9 +837,12 @@ function analyzeCandidate(
       types: pair.types,
       etypes: pair.etypes,
       typelinksVa: slice.ptr,
+      typelinksLen: slice.len,
+      typelinksCap: slice.cap,
       typelinkOffsets: offsets,
-      typelinkSampled: check.sampled,
-      typelinkValid: check.valid,
+      typelinkSampled: stats.total,
+      typelinkValid: stats.valid,
+      typelinkStats: stats,
       score,
     },
     diag,
@@ -739,7 +881,14 @@ export function findModuledata(
   const consider = (base: number, pc: PcHeaderInfo | null): void => {
     const res = analyzeCandidate(mem, base, pc);
     details.push(res.diag);
-    if (res.info && (!best || res.info.score > best.score)) best = res.info;
+    if (
+      res.info &&
+      (!best ||
+        res.info.typelinkValid > best.typelinkValid ||
+        (res.info.typelinkValid === best.typelinkValid && res.info.score > best.score))
+    ) {
+      best = res.info;
+    }
   };
 
   const seen = new Set<number>();
