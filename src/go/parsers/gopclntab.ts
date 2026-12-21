@@ -35,9 +35,29 @@ export function splitGoSymbolName(fullName: string): {
     return { pkgName: 'runtime/type', funcName: fullName };
   }
 
-  const lastSlash = fullName.lastIndexOf('/');
+  // Track generic bracket depth [...] so '/' and '.' inside type parameters
+  // never split a generic instantiation into a fake package name.
+  let depth = 0;
+  let lastSlash = -1;
+  for (let i = 0; i < fullName.length; i++) {
+    const ch = fullName[i];
+    if (ch === '[') depth++;
+    else if (ch === ']' && depth > 0) depth--;
+    else if (ch === '/' && depth === 0) lastSlash = i;
+  }
+
   const searchStart = lastSlash >= 0 ? lastSlash + 1 : 0;
-  const dotIdx = fullName.indexOf('.', searchStart);
+  depth = 0;
+  let dotIdx = -1;
+  for (let i = searchStart; i < fullName.length; i++) {
+    const ch = fullName[i];
+    if (ch === '[') depth++;
+    else if (ch === ']' && depth > 0) depth--;
+    else if (ch === '.' && depth === 0) {
+      dotIdx = i;
+      break;
+    }
+  }
 
   if (dotIdx > 0) {
     return {

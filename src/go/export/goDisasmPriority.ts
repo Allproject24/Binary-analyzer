@@ -3,9 +3,18 @@ import type { GoAnalysisSummary, GoModuleDep } from '../types';
 
 export const DEFAULT_MAX_PRIORITY_FUNCS = 4000;
 export const DEFAULT_MAX_PRIORITY_INSNS = 120_000;
-export const MAX_TIER1_SAFE_INSNS = 800_000;
-export const DEFAULT_MAX_INSNS_PER_FUNC = 240;
-export const DEFAULT_MAX_TIER1_INSNS_PER_FUNC = 600;
+export const MAX_TIER1_SAFE_INSNS = 2_000_000;
+export const DEFAULT_MAX_INSNS_PER_FUNC = 512;
+export const DEFAULT_MAX_TIER1_INSNS_PER_FUNC = 4_000;
+export const MAX_TARGET_PKG_INSNS_PER_FUNC = 100_000;
+
+export function matchesTargetPackage(pkgName: string, targetPackages: string[] = []): boolean {
+  if (!pkgName || targetPackages.length === 0) return false;
+  return targetPackages.some((raw) => {
+    const t = raw.trim().replace(/\/+$/, '');
+    return t.length > 0 && (pkgName === t || pkgName.startsWith(`${t}/`));
+  });
+}
 
 const TIER2_PKG_EXACT = new Set([
   'net',
@@ -148,6 +157,7 @@ export function selectTieredGoFunctions(
   summary: GoAnalysisSummary,
   cachedAddrs: Iterable<number>,
   maxTotalFuncs = DEFAULT_MAX_PRIORITY_FUNCS,
+  targetPackages: string[] = [],
 ): TieredPrioritySelection {
   const mainPath = summary.buildInfo.mainPath || '';
   const modules = summary.buildInfo.modules ?? [];
@@ -175,8 +185,15 @@ export function selectTieredGoFunctions(
   const tier2Syms: UnifiedSymbol[] = [];
   const tier3Syms: UnifiedSymbol[] = [];
 
+  const hasTargets = targetPackages.length > 0;
   for (const sym of summary.symbols) {
     if (!isExecutableAligned(sym, summary)) continue;
+    if (hasTargets) {
+      if (matchesTargetPackage(sym.pkgName, targetPackages)) {
+        tier1aSyms.push(sym);
+      }
+      continue;
+    }
     const st = classifyGoPackageSubTier(sym.pkgName, mainPath, modules);
     if (st === '1a') tier1aSyms.push(sym);
     else if (st === '1b') tier1bSyms.push(sym);

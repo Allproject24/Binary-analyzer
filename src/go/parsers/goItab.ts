@@ -43,9 +43,11 @@ const KIND_NAMES: Record<number, string> = {
   26: 'unsafe.Pointer',
 };
 
-const MAX_ITABS = 2000;
-const MAX_NON_STRUCT_TYPES = 1500;
-const MAX_STRUCTURAL_SCAN_BYTES = 8 * 1024 * 1024;
+// High caps so multi-protocol binaries (e.g. libaio.so) do not silently drop
+// itabs or non-struct types belonging to later packages.
+const MAX_ITABS = 50_000;
+const MAX_NON_STRUCT_TYPES = 40_000;
+const MAX_STRUCTURAL_SCAN_BYTES = 32 * 1024 * 1024;
 
 function isExecAddr(elf: ParsedElfFile, addr: number): boolean {
   if (addr <= 0 || addr % 4 !== 0) return false;
@@ -310,11 +312,23 @@ export function extractGoItabAndNonStructTypes(
       }
 
       const rawName = insp.name || (KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`);
-      const dotIdx = rawName.lastIndexOf('.');
-      const pkgPath = dotIdx > 0 ? rawName.slice(0, dotIdx) : 'builtin';
+      const cleanForSplit = rawName.replace(/^(\*|\[\d*\])+/, '');
+      let bDepth = 0;
+      let dotIdx = -1;
+      for (let k = cleanForSplit.length - 1; k >= 0; k--) {
+        const ch = cleanForSplit[k];
+        if (ch === ']') bDepth++;
+        else if (ch === '[' && bDepth > 0) bDepth--;
+        else if (ch === '.' && bDepth === 0) {
+          dotIdx = k;
+          break;
+        }
+      }
+      const rawPkg = dotIdx > 0 ? cleanForSplit.slice(0, dotIdx) : 'builtin';
+      const pkgPath = rawPkg.replace(/^\*+/, '') || 'builtin';
       seenType.add(typeVa);
       nonStructTypes.push({
-        name: dotIdx > 0 ? rawName.slice(dotIdx + 1) : rawName,
+        name: dotIdx > 0 ? cleanForSplit.slice(dotIdx + 1) : cleanForSplit,
         fullName: rawName,
         pkgPath,
         kind: kindName,

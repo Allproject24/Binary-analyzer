@@ -7,16 +7,31 @@ import type {
   GoNonStructType,
   GoPackageGroup,
 } from '../types';
-import { classifyGoPackageTier } from './goDisasmPriority';
+import { classifyGoPackageTier, matchesTargetPackage } from './goDisasmPriority';
 import { extractGoPriorityConstants } from '../disasm/goConstants';
 import { liftGoFunctionsBatch, type LiftedFunction } from '../lift/goLifter';
 
+function shortHashHex(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
 function sanitizePkgFileBase(pkgName: string): string {
-  const clean = pkgName
+  const hasGeneric = pkgName.includes('[') || pkgName.includes('go.shape.');
+  const stripped = pkgName.replace(/\[.*$/, '');
+  const clean = stripped
     .replace(/[^a-zA-Z0-9/_-]+/g, '_')
     .replace(/\/+/g, '/')
     .replace(/^\/+|\/+$/g, '');
-  return clean || 'global';
+  const base = clean || 'global';
+  if (hasGeneric || base.length > 100) {
+    return `${base.slice(0, 88).replace(/[/\_]+$/, '')}_${shortHashHex(pkgName)}`;
+  }
+  return base;
 }
 
 function sanitizeFlatName(name: string): string {
@@ -73,9 +88,11 @@ function buildGoMod(summary: GoAnalysisSummary): string {
   if (replaces.length > 0) {
     lines.push('', 'replace (');
     for (const r of replaces) {
-      const target = r.replaceVersion
-        ? `${r.replacePath} ${r.replaceVersion}`
-        : r.replacePath;
+      const ver =
+        r.replaceVersion && r.replaceVersion !== '(devel)'
+          ? r.replaceVersion
+          : '';
+      const target = ver ? `${r.replacePath} ${ver}` : r.replacePath;
       lines.push(`\t${r.path} => ${target}`);
     }
     lines.push(')');
@@ -452,9 +469,21 @@ function inferSigFromDisasm(
 
   for (let r = 0; r < 6; r++) {
     const xr = new RegExp(`\\b[xw]${r}\\b`, 'i');
+    const destRe = new RegExp(`^\\s*[xw]${r}\\b`, 'i');
     const derefRe = new RegExp(`\\[\\s*x${r}\\b`, 'i');
-    const usedInHead = head.some((ins) => xr.test(ins.opStr));
-    if (!usedInHead) continue;
+    // Require read-before-write so clobbered caller-saved registers are not
+    // misclassified as input parameters.
+    const firstUseIdx = head.findIndex((ins) => xr.test(ins.opStr));
+    if (firstUseIdx < 0) continue;
+    const firstUse = head[firstUseIdx];
+    const mnem = firstUse.mnemonic.toLowerCase();
+    const isLoadOrPureWrite =
+      /^(mov|movz|movn|adrp|adr|ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|fmov)$/i.test(mnem) &&
+      destRe.test(firstUse.opStr);
+    const readInSrc = firstUse.opStr.includes(',')
+      ? xr.test(firstUse.opStr.slice(firstUse.opStr.indexOf(',') + 1))
+      : false;
+    if (isLoadOrPureWrite && !readInSrc) continue;
     const derefHit = head.find(
       (ins) => /^(ldr|ldrb|ldrh|ldp|str|strb|strh|stp)$/i.test(ins.mnemonic) && derefRe.test(ins.opStr),
     );
@@ -526,12 +555,16 @@ function inferSigFromDisasm(
         ? sig.params.map((p) => ({ ...p, source: 'unknown' }))
         : null;
 
+  const resolvedByInfer =
+    (inferredFromProlog || inferredFromCallsite) &&
+    sig.reason === 'signature tidak tersedia' &&
+    (finalParams !== null || inferredReturns !== null);
   return {
     params: finalParams,
     returns: inferredReturns,
     inferredFromProlog,
     inferredFromCallsite,
-    reason: sig.reason,
+    reason: resolvedByInfer ? 'di-infer dari disassembly (prolog/callsite)' : sig.reason,
   };
 }
 
@@ -675,7 +708,7 @@ function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name
   }
 
   if (lines.length <= 500) {
-    return [{ name: '09_data_sections.md', content: lines.join('\n') }];
+    return [{ name: '05_static_data_and_strings/data_sections.md', content: lines.join('\n') }];
   }
 
   const chunks: Array<{ name: string; content: string }> = [];
@@ -684,7 +717,10 @@ function buildStaticDataMarkdownChunks(summary: GoAnalysisSummary): Array<{ name
   for (let i = 0; i < lines.length; i += chunkSize) {
     const slice = lines.slice(i, i + chunkSize);
     chunks.push({
-      name: part === 1 ? '09_data_sections.md' : `09_data_sections_part${part}.md`,
+      name:
+        part === 1
+          ? '05_static_data_and_strings/data_sections.md'
+          : `05_static_data_and_strings/data_sections_part${part}.md`,
       content: slice.join('\n'),
     });
     part++;
@@ -740,11 +776,15 @@ function buildNonStructTypeFiles(summary: GoAnalysisSummary): Array<{ name: stri
 
   const files: Array<{ name: string; content: string }> = [];
   const sortedPkgs = Array.from(byPkg.entries())
-    .sort((a, b) => b[1].length - a[1].length)
-    .slice(0, 30);
+    .sort((a, b) => b[1].length - a[1].length);
+  const usedTypeFileNames = new Set<string>();
 
   for (const [pkg, list] of sortedPkgs) {
-    const fileName = `06_types_${sanitizeFlatName(pkg)}.md`;
+    let fileName = `03_types_and_itab/types_by_package/${sanitizeFlatName(pkg)}.md`;
+    if (usedTypeFileNames.has(fileName)) {
+      fileName = `03_types_and_itab/types_by_package/${sanitizeFlatName(pkg)}_${shortHashHex(pkg).slice(0, 6)}.md`;
+    }
+    usedTypeFileNames.add(fileName);
     const lines: string[] = [
       `# Tipe Non-Struct Go — \`${pkg}\``,
       '',
@@ -768,6 +808,7 @@ export async function generateGoExportZip(
   stringsXref: StringXref[],
   extraWarnings: string[] = [],
   tierStats?: GoDisasmTierStats,
+  targetPackages: string[] = [],
 ): Promise<Blob> {
   const zip = new ZipWriter();
 
@@ -849,29 +890,30 @@ export async function generateGoExportZip(
   const goStructure: Record<string, string> = {
     '00_START_HERE.md': 'Entry point: ringkasan binary Go, quick findings, TOC, dan lookup cepat.',
     '_meta.json': 'Metadata machine-readable untuk AI (structure, counts, quickFacts, howToFind, agentHints).',
-    'report.json': 'Ringkasan metadata analisis Go mode (buildInfo, gopclntab, cgoJni, packages, warnings).',
-    'symbols.csv': 'Daftar simbol fungsi Go yang telah dideduplikasi (sumber gopclntab/dynsym + penanda compiler-generated).',
-    'callgraph.json': 'Graf pemanggilan fungsi (nodes dan edges).',
-    'packages.json': 'Daftar paket dan file sumber beserta jumlah fungsi.',
-    'types.json': 'Definisi struct dan field Go hasil ekstraksi.',
-    '05_named_types.json': 'Tipe non-struct Go (alias, named primitive, slice, array, map, chan, func, interface, ptr).',
-    '05_types_nonstruct.md': 'Ringkasan markdown tipe non-struct Go.',
-    '06_itab.json': 'Peta implementasi interface -> tipe konkret (runtime.itabTable / itablinks / structural-scan) beserta alasan per sumber.',
-    '06_itab.md': 'Ringkasan tabel itab (interface -> concrete type) dan hasil pencarian tiap sumber.',
+    '01_summary/report.json': 'Ringkasan metadata analisis Go mode (buildInfo, gopclntab, cgoJni, packages, warnings).',
+    '02_symbols_and_graph/symbols.csv': 'Daftar simbol fungsi Go yang telah dideduplikasi (sumber gopclntab/dynsym + penanda compiler-generated).',
+    '02_symbols_and_graph/packages.json': 'Daftar paket dan file sumber beserta jumlah fungsi.',
+    '02_symbols_and_graph/callgraph.json': 'Graf pemanggilan fungsi (nodes dan edges).',
+    '03_types_and_itab/types.json': 'Definisi struct dan field Go hasil ekstraksi.',
+    '03_types_and_itab/non_struct_types.json': 'Tipe non-struct Go (alias, named primitive, slice, array, map, chan, func, interface, ptr).',
+    '03_types_and_itab/non_struct_types.md': 'Ringkasan markdown tipe non-struct Go.',
+    '03_types_and_itab/itab.json': 'Peta implementasi interface -> tipe konkret (runtime.itabTable / itablinks / structural-scan) beserta alasan per sumber.',
+    '03_types_and_itab/itab.md': 'Ringkasan tabel itab (interface -> concrete type) dan hasil pencarian tiap sumber.',
     ...(nonStructFiles.length > 0
-      ? { '06_types_*.md': `${nonStructFiles.length} file tipe non-struct Go (alias/func/named) per paket.` }
+      ? { '03_types_and_itab/types_by_package/*.md': `${nonStructFiles.length} file tipe non-struct Go (alias/func/named) per paket.` }
       : {}),
-    'signatures.json': 'Signature fungsi Go (_func.argsSize + receiver; null + reason bila tidak tersedia).',
-    'constants.json': 'Konstanta MOVZ/MOVK, imm, CMP imm, ADRP+ADD, literal pool untuk fungsi prioritas.',
-    '09_data_sections.json': 'Metadata section .rodata/.data dan window byte simbol global (maks 256B/simbol).',
-    '09_data_sections.md': 'Ringkasan markdown data statis (auto-split bila >500 baris).',
-    'strings_xref.json': 'String (batas 4096B) dan referensi fungsi/instruksi terkait.',
-    'disasm_resolved.md': 'Disassembly ARM64 Go prioritas teranotasi lengkap (big file).',
-    'disasm_resolved.txt': 'Disassembly ARM64 Go prioritas plain text (big file).',
-    '99_disasm_pseudo.md': 'Pseudocode Go hasil lifting ARM64 untuk seluruh fungsi ter-disasm (pseudo-generated: verify).',
-    '99_skeleton/INDEX.md': 'Indeks seluruh paket skeleton beserta jumlah fungsi dan status lifting (lifted/partial/stub).',
-    'pseudo_functions.json': 'Data terstruktur CFG basic block, ekspresi, panggilan, dan struktur kontrol beserta confidence.',
-    'skeleton/': 'go.mod, file .go ber-pseudocode hasil lifting per paket, dan skeleton assembly _arm64.s.',
+    '04_signatures_and_constants/signatures.json': 'Signature fungsi Go (_func.argsSize + receiver; null + reason bila tidak tersedia).',
+    '04_signatures_and_constants/constants.json': 'Konstanta MOVZ/MOVK, imm, CMP imm, ADRP+ADD, literal pool untuk fungsi prioritas.',
+    '05_static_data_and_strings/data_sections.json': 'Metadata section .rodata/.data dan window byte simbol global (maks 256B/simbol).',
+    '05_static_data_and_strings/data_sections.md': 'Ringkasan markdown data statis (auto-split bila >500 baris).',
+    '05_static_data_and_strings/strings_xref.json': 'String (batas 4096B) dan referensi fungsi/instruksi terkait.',
+    '06_disassembly/disasm_resolved.md': 'Disassembly ARM64 Go prioritas teranotasi lengkap (big file).',
+    '06_disassembly/disasm_resolved.txt': 'Disassembly ARM64 Go prioritas plain text (big file).',
+    '06_disassembly/disasm_pseudo.md': 'Pseudocode Go hasil lifting ARM64 untuk seluruh fungsi ter-disasm (pseudo-generated: verify).',
+    '06_disassembly/pseudo_functions.json': 'Data terstruktur CFG basic block, ekspresi, panggilan, dan struktur kontrol beserta confidence.',
+    '07_skeleton/INDEX.md': 'Indeks seluruh paket skeleton beserta jumlah fungsi dan status lifting (lifted/partial/stub).',
+    '07_skeleton/go.mod': 'Modul Go rekonstruksi (tanpa suffix (devel) invalid pada replace).',
+    '07_skeleton/': 'File .go ber-pseudocode hasil lifting per paket dan skeleton assembly _arm64.s.',
   };
 
   const goMeta = {
@@ -930,21 +972,21 @@ export async function generateGoExportZip(
       topPackages: summary.packages.slice(0, 10).map((p) => `${p.name} (${p.funcCount})`),
     },
     howToFind: {
-      summary: 'report.json',
-      symbols: 'symbols.csv',
-      callGraph: 'callgraph.json',
-      packages: 'packages.json',
-      types: 'types.json',
-      itab: '06_itab.md',
-      signatures: 'signatures.json',
-      constants: 'constants.json',
-      staticData: '09_data_sections.md',
-      stringsXref: 'strings_xref.json',
-      disasm: 'disasm_resolved.md',
-      skeleton: '99_skeleton/INDEX.md',
+      summary: '01_summary/report.json',
+      symbols: '02_symbols_and_graph/symbols.csv',
+      callGraph: '02_symbols_and_graph/callgraph.json',
+      packages: '02_symbols_and_graph/packages.json',
+      types: '03_types_and_itab/types.json',
+      itab: '03_types_and_itab/itab.md',
+      signatures: '04_signatures_and_constants/signatures.json',
+      constants: '04_signatures_and_constants/constants.json',
+      staticData: '05_static_data_and_strings/data_sections.md',
+      stringsXref: '05_static_data_and_strings/strings_xref.json',
+      disasm: '06_disassembly/disasm_resolved.md',
+      skeleton: '07_skeleton/INDEX.md',
     },
     agentHints:
-      'Mulai dari 00_START_HERE.md lalu cek packages.json, types.json, 06_itab.md (bila ada), signatures.json, constants.json, dan 09_data_sections.md sebelum membuka big file disasm_resolved.md/.txt.',
+      'Mulai dari 00_START_HERE.md lalu cek 02_symbols_and_graph/, 03_types_and_itab/, 04_signatures_and_constants/, dan 05_static_data_and_strings/ sebelum membuka big file di 06_disassembly/.',
   };
 
   const goStartHereLines: string[] = [
@@ -979,27 +1021,28 @@ export async function generateGoExportZip(
     '',
     '| Yang Dicari | Buka File |',
     '| --- | --- |',
-    '| Ringkasan & JNI/CGO | `report.json` |',
-    '| Struktur struct & field | `types.json` |',
-    '| Interface -> tipe konkret | `06_itab.md` / `06_itab.json` |',
-    '| Signature fungsi | `signatures.json` |',
-    '| Konstanta fungsi prioritas | `constants.json` |',
-    '| Data statis .rodata/.data | `09_data_sections.md` / `.json` |',
-    '| String & xref fungsi | `strings_xref.json` |',
-    '| Skeleton Go & asm | `skeleton/` |',
-    '| Disasm lengkap (big file) | `disasm_resolved.md` / `disasm_resolved.txt` |',
+    '| Ringkasan & JNI/CGO | `01_summary/report.json` |',
+    '| Simbol, paket & call graph | `02_symbols_and_graph/` |',
+    '| Struktur struct & field | `03_types_and_itab/types.json` |',
+    '| Interface -> tipe konkret | `03_types_and_itab/itab.md` / `itab.json` |',
+    '| Signature fungsi | `04_signatures_and_constants/signatures.json` |',
+    '| Konstanta fungsi prioritas | `04_signatures_and_constants/constants.json` |',
+    '| Data statis .rodata/.data | `05_static_data_and_strings/data_sections.md` / `.json` |',
+    '| String & xref fungsi | `05_static_data_and_strings/strings_xref.json` |',
+    '| Skeleton Go & asm | `07_skeleton/INDEX.md` |',
+    '| Disasm lengkap (big file) | `06_disassembly/disasm_resolved.md` / `.txt` |',
     '',
   ];
 
   zip.file('00_START_HERE.md', goStartHereLines.join('\n'));
   zip.file('_meta.json', JSON.stringify(goMeta, null, 2));
-  zip.file('report.json', JSON.stringify(report, null, 2));
-  zip.file('symbols.csv', buildSymbolsCsv(summary));
-  zip.file('callgraph.json', JSON.stringify(callGraphJson, null, 2));
-  zip.file('packages.json', JSON.stringify(packagesJson, null, 2));
-  zip.file('types.json', JSON.stringify(buildTypesJson(summary), null, 2));
+  zip.file('01_summary/report.json', JSON.stringify(report, null, 2));
+  zip.file('02_symbols_and_graph/symbols.csv', buildSymbolsCsv(summary));
+  zip.file('02_symbols_and_graph/callgraph.json', JSON.stringify(callGraphJson, null, 2));
+  zip.file('02_symbols_and_graph/packages.json', JSON.stringify(packagesJson, null, 2));
+  zip.file('03_types_and_itab/types.json', JSON.stringify(buildTypesJson(summary), null, 2));
   zip.file(
-    '05_named_types.json',
+    '03_types_and_itab/non_struct_types.json',
     JSON.stringify(
       {
         count: summary.itabExtras.nonStructTypes.length,
@@ -1017,7 +1060,7 @@ export async function generateGoExportZip(
     ),
   );
   zip.file(
-    '05_types_nonstruct.md',
+    '03_types_and_itab/non_struct_types.md',
     [
       `# Tipe Non-Struct Go — ${summary.fileName}`,
       '',
@@ -1025,15 +1068,15 @@ export async function generateGoExportZip(
       '',
       '| Tipe | Kind | Package | Size (B) | Detail |',
       '| --- | --- | --- | --- | --- |',
-      ...summary.itabExtras.nonStructTypes.slice(0, 500).map(
+      ...summary.itabExtras.nonStructTypes.map(
         (t) => `| \`${t.fullName}\` | ${t.kind} | \`${t.pkgPath}\` | ${t.size} | \`${t.detail}\` |`,
       ),
       '',
     ].join('\n'),
   );
-  zip.file('signatures.json', JSON.stringify(enrichedSigs.entries, null, 2));
-  zip.file('constants.json', JSON.stringify(constantsBuilt.data, null, 2));
-  zip.file('09_data_sections.json', JSON.stringify(summary.staticData, null, 2));
+  zip.file('04_signatures_and_constants/signatures.json', JSON.stringify(enrichedSigs.entries, null, 2));
+  zip.file('04_signatures_and_constants/constants.json', JSON.stringify(constantsBuilt.data, null, 2));
+  zip.file('05_static_data_and_strings/data_sections.json', JSON.stringify(summary.staticData, null, 2));
   for (const chunk of staticMdChunks) {
     zip.file(chunk.name, chunk.content);
   }
@@ -1041,7 +1084,7 @@ export async function generateGoExportZip(
     summary.itabExtras.itabs.map((it) => `${it.interfaceName}->${it.concreteType}`),
   ).size;
   zip.file(
-    '06_itab.json',
+    '03_types_and_itab/itab.json',
     JSON.stringify(
       {
         available: summary.itabExtras.itabAvailable,
@@ -1064,13 +1107,13 @@ export async function generateGoExportZip(
       2,
     ),
   );
-  zip.file('06_itab.md', buildItabMarkdown(summary));
+  zip.file('03_types_and_itab/itab.md', buildItabMarkdown(summary));
   for (const nf of nonStructFiles) {
     zip.file(nf.name, nf.content);
   }
-  zip.file('strings_xref.json', JSON.stringify(stringsXrefFull, null, 2));
-  zip.file('disasm_resolved.md', buildDisasmMarkdown(summary, disasms));
-  zip.file('disasm_resolved.txt', buildDisasmText(summary, disasms));
+  zip.file('05_static_data_and_strings/strings_xref.json', JSON.stringify(stringsXrefFull, null, 2));
+  zip.file('06_disassembly/disasm_resolved.md', buildDisasmMarkdown(summary, disasms));
+  zip.file('06_disassembly/disasm_resolved.txt', buildDisasmText(summary, disasms));
 
 
   const tier1Pkgs = summary.packages.filter(
@@ -1079,8 +1122,11 @@ export async function generateGoExportZip(
   const otherPkgs = summary.packages.filter(
     (p) => classifyGoPackageTier(p.name, summary.buildInfo.mainPath, summary.buildInfo.modules) !== 1,
   );
-  // Always include EVERY Tier 1 package plus top other packages
-  const pkgList = [...tier1Pkgs, ...otherPkgs.slice(0, 120)];
+  // Include target packages exclusively when targetPackages is set; otherwise export EVERY package without truncation
+  const pkgList =
+    targetPackages.length > 0
+      ? summary.packages.filter((p) => matchesTargetPackage(p.name, targetPackages))
+      : [...tier1Pkgs, ...otherPkgs];
   let skeletonFunctions = 0;
   const skelIndexLines: string[] = [
     `# Skeleton Index — ${summary.fileName}`,
@@ -1091,11 +1137,16 @@ export async function generateGoExportZip(
     '| --- | --- | --- | --- | --- | --- |',
   ];
 
-  const skeleton = zip.folder('skeleton');
+  const skeleton = zip.folder('07_skeleton');
   if (skeleton) {
     skeleton.file('go.mod', buildGoMod(summary));
+    const usedSkelBases = new Set<string>();
     for (const pkg of pkgList) {
-      const base = sanitizePkgFileBase(pkg.name);
+      let base = sanitizePkgFileBase(pkg.name);
+      if (usedSkelBases.has(base)) {
+        base = `${base.slice(0, 88).replace(/[/\_]+$/, '')}_${shortHashHex(pkg.name)}`;
+      }
+      usedSkelBases.add(base);
       const tier = classifyGoPackageTier(pkg.name, summary.buildInfo.mainPath, summary.buildInfo.modules);
       const liftedCnt = pkg.symbols.filter((s) => liftedByAddr.has(s.address)).length;
       const status = liftedCnt === pkg.funcCount && pkg.funcCount > 0 ? 'lifted' : liftedCnt > 0 ? 'partial' : 'stub';
@@ -1103,11 +1154,11 @@ export async function generateGoExportZip(
       skeleton.file(`${base}_arm64.s`, buildPackageAsmStub(pkg, disasmByAddr));
       skeletonFunctions += pkg.funcCount;
       skelIndexLines.push(
-        `| \`${pkg.name}\` | T${tier} | \`skeleton/${base}.go\` | ${pkg.funcCount} | ${liftedCnt} | ${status} |`,
+        `| \`${pkg.name}\` | T${tier} | \`07_skeleton/${base}.go\` | ${pkg.funcCount} | ${liftedCnt} | ${status} |`,
       );
     }
   }
-  zip.file('99_skeleton/INDEX.md', skelIndexLines.join('\n') + '\n');
+  zip.file('07_skeleton/INDEX.md', skelIndexLines.join('\n') + `\n\n- **Total Fungsi Skeleton**: ${skeletonFunctions}\n`);
 
   const pseudoMdLines: string[] = [
     `# Pseudocode Go (Lifting ARM64) — ${summary.fileName}`,
@@ -1122,9 +1173,9 @@ export async function generateGoExportZip(
   for (const lf of liftedFuncs) {
     pseudoMdLines.push(`## \`${lf.symbolName}\``, '', '```go', lf.pseudoCode, '```', '');
   }
-  zip.file('99_disasm_pseudo.md', pseudoMdLines.join('\n'));
+  zip.file('06_disassembly/disasm_pseudo.md', pseudoMdLines.join('\n'));
   zip.file(
-    'pseudo_functions.json',
+    '06_disassembly/pseudo_functions.json',
     JSON.stringify(
       {
         stats: liftStats,

@@ -10,8 +10,8 @@ import {
 } from '../../core/strings/rodata';
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
-export const MAX_GO_STRING_LEN = 16384;
-const MAX_STRING_HEADER_LEN = 32768;
+export const MAX_GO_STRING_LEN = 65536;
+const MAX_STRING_HEADER_LEN = 131072;
 
 /**
  * Go string values are StringHeader { Data uintptr, Len int } (16 bytes, little-endian).
