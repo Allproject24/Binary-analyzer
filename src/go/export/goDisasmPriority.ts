@@ -1,8 +1,8 @@
 import type { UnifiedSymbol } from '../../core/types/elf';
 import type { GoAnalysisSummary, GoModuleDep } from '../types';
 
-export const DEFAULT_MAX_PRIORITY_FUNCS = 4000;
-export const DEFAULT_MAX_PRIORITY_INSNS = 120_000;
+export const DEFAULT_MAX_PRIORITY_FUNCS = 25_000;
+export const DEFAULT_MAX_PRIORITY_INSNS = 500_000;
 export const MAX_TIER1_SAFE_INSNS = 2_000_000;
 export const DEFAULT_MAX_INSNS_PER_FUNC = 512;
 export const DEFAULT_MAX_TIER1_INSNS_PER_FUNC = 4_000;

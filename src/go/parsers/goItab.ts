@@ -282,60 +282,75 @@ export function extractGoItabAndNonStructTypes(
     structuralScanReason = 'dilewati (itab sudah ditemukan dari sumber primer)';
   }
 
-  // --- Extract non-struct named/alias/func types from typelinks ---
+  // --- Extract non-struct named/alias/func types from typelinks (+ Go 1.27+ fallback scan) ---
   const nonStructTypes: GoNonStructType[] = [];
+  const seenType = new Set<number>();
+
+  const tryPushNonStruct = (typeVa: number, requireNamed: boolean): void => {
+    if (nonStructTypes.length >= MAX_NON_STRUCT_TYPES) return;
+    if (typeVa < typesBase || typeVa >= etypes || seenType.has(typeVa)) return;
+    const insp = inspectType(mem, typesBase, typeVa, false);
+    if (insp.failure || insp.kind === KIND_STRUCT) return;
+    if (requireNamed && !insp.name) return;
+    if (!insp.name && insp.kind < 17) return;
+
+    const kindName = KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`;
+    let detail = kindName;
+    if (insp.kind === KIND_FUNC) {
+      const inCount = mem.u16(typeVa + 48);
+      const outCount = mem.u16(typeVa + 50);
+      if (inCount !== null && outCount !== null && inCount <= 64 && outCount <= 64) {
+        const variadic = (outCount & 0x8000) !== 0;
+        const outReal = outCount & 0x7fff;
+        detail = `func(in=${inCount}, out=${outReal}${variadic ? ', variadic' : ''})`;
+      }
+    }
+
+    const rawName = insp.name || (KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`);
+    const cleanForSplit = rawName.replace(/^(\*|\[\d*\])+/, '');
+    let bDepth = 0;
+    let dotIdx = -1;
+    for (let k = cleanForSplit.length - 1; k >= 0; k--) {
+      const ch = cleanForSplit[k];
+      if (ch === ']') bDepth++;
+      else if (ch === '[' && bDepth > 0) bDepth--;
+      else if (ch === '.' && bDepth === 0) {
+        dotIdx = k;
+        break;
+      }
+    }
+    const rawPkg = dotIdx > 0 ? cleanForSplit.slice(0, dotIdx) : 'builtin';
+    const pkgPath = rawPkg.replace(/^\*+/, '') || 'builtin';
+    seenType.add(typeVa);
+    nonStructTypes.push({
+      name: dotIdx > 0 ? cleanForSplit.slice(dotIdx + 1) : cleanForSplit,
+      fullName: rawName,
+      pkgPath,
+      kind: kindName,
+      size: insp.size,
+      typeOffset: typeVa - typesBase,
+      detail,
+    });
+  };
+
   const tlVa = diag.typelinksVaddr;
   const tlCount = diag.typelinkEntries;
   if (tlVa > 0 && tlCount > 0 && mem.isIn(tlVa, PF_R)) {
     const limit = Math.min(tlCount, 40_000);
-    const seenType = new Set<number>();
     for (let i = 0; i < limit; i++) {
       if (nonStructTypes.length >= MAX_NON_STRUCT_TYPES) break;
       const rel = mem.i32(tlVa + i * 4);
       if (rel === null) continue;
-      const typeVa = typesBase + rel;
-      if (typeVa < typesBase || typeVa >= etypes || seenType.has(typeVa)) continue;
-      const insp = inspectType(mem, typesBase, typeVa, false);
-      if (insp.failure || insp.kind === KIND_STRUCT) continue;
-      if (!insp.name && insp.kind < 17) continue;
+      tryPushNonStruct(typesBase + rel, false);
+    }
+  }
 
-      const kindName = KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`;
-      let detail = kindName;
-      if (insp.kind === KIND_FUNC) {
-        const inCount = mem.u16(typeVa + 48);
-        const outCount = mem.u16(typeVa + 50);
-        if (inCount !== null && outCount !== null && inCount <= 64 && outCount <= 64) {
-          const variadic = (outCount & 0x8000) !== 0;
-          const outReal = outCount & 0x7fff;
-          detail = `func(in=${inCount}, out=${outReal}${variadic ? ', variadic' : ''})`;
-        }
-      }
-
-      const rawName = insp.name || (KIND_NAMES[insp.kind] ?? `kind_${insp.kind}`);
-      const cleanForSplit = rawName.replace(/^(\*|\[\d*\])+/, '');
-      let bDepth = 0;
-      let dotIdx = -1;
-      for (let k = cleanForSplit.length - 1; k >= 0; k--) {
-        const ch = cleanForSplit[k];
-        if (ch === ']') bDepth++;
-        else if (ch === '[' && bDepth > 0) bDepth--;
-        else if (ch === '.' && bDepth === 0) {
-          dotIdx = k;
-          break;
-        }
-      }
-      const rawPkg = dotIdx > 0 ? cleanForSplit.slice(0, dotIdx) : 'builtin';
-      const pkgPath = rawPkg.replace(/^\*+/, '') || 'builtin';
-      seenType.add(typeVa);
-      nonStructTypes.push({
-        name: dotIdx > 0 ? cleanForSplit.slice(dotIdx + 1) : cleanForSplit,
-        fullName: rawName,
-        pkgPath,
-        kind: kindName,
-        size: insp.size,
-        typeOffset: typeVa - typesBase,
-        detail,
-      });
+  // Fallback for Go 1.27+ binaries where moduledata.typelinks layout shifted or yields <= 10 entries
+  if (nonStructTypes.length <= 10 && typesBase > 0 && etypes > typesBase) {
+    const maxSpan = Math.min(etypes - typesBase, MAX_STRUCTURAL_SCAN_BYTES);
+    for (let off = 0; off + 48 <= maxSpan; off += 8) {
+      if (nonStructTypes.length >= MAX_NON_STRUCT_TYPES) break;
+      tryPushNonStruct(typesBase + off, true);
     }
   }
 

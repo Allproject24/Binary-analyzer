@@ -556,7 +556,6 @@ function inferSigFromDisasm(
         : null;
 
   const resolvedByInfer =
-    (inferredFromProlog || inferredFromCallsite) &&
     sig.reason === 'signature tidak tersedia' &&
     (finalParams !== null || inferredReturns !== null);
   return {
